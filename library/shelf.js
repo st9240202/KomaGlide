@@ -2,6 +2,7 @@ import { locale, localeNames, localizeDocument, t } from './i18n.js';
 import { shelf, readChapter, readExportChapters, readExportMetadata, readerBlob, setFavorite, setLimit, markComicChapterRead } from './store.js';
 import { makeReaderThumbnail, mountReaderControls, watchReaderTheme, readerPreferencesKey, readReaderPreferences, writeReaderPreferences, readComicPosition, writeComicPosition } from './reader-controls.js';
 import { makeComicZip, validateComicZip } from './comic-zip.js';
+import { mountShelfManagement } from './shelf-management.js';
 
 export function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, openNovel, legacyView }) {
   localizeDocument();
@@ -87,6 +88,8 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
     notice.hidden = !text;
     return notice;
   }
+
+  const management = mountShelfManagement({ el, notify, announce, messageFor });
 
   async function readStorageProtection(method) {
     try {
@@ -301,7 +304,7 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
     updateExportControls();
   };
   $('export-download').onclick = () => { zipClickedAt = Date.now(); };
-  const exportRevision = chapter => JSON.stringify([chapter.key, chapter.imageRevision, chapter.count]);
+  const exportRevision = chapter => JSON.stringify([chapter.key, chapter.imageRevision, chapter.count, chapter.workTitle, chapter.chapterTitle]);
   function clearStaleZip(chapters) {
     if (chapters.some((chapter, i) => !chapter || exportRevision(chapter) !== zipChapters[i])) {
       clearPreparedZip();
@@ -352,7 +355,7 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
     }
   };
 
-  function showBooks(data, starred, exporting, novels) {
+  function showBooks(data, starred, exporting, novels, managing) {
     const protectedWorks = new Set(data.favorites.map(key => JSON.stringify(key)));
     const groups = new Map();
     for (const chapter of data.chapters) {
@@ -367,10 +370,11 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
       if (chapter.lastRead > group.recent.lastRead) group.recent = chapter;
     }
     exportRows = [];
+    management.beginRender();
     const frag = document.createDocumentFragment();
     for (const group of [...groups.values()].sort((a, b) => b.recent.lastRead - a.recent.lastRead)) {
       const { recent, workKey, workStar } = group;
-      const article = el('article', null, 'work');
+      const article = el('article', null, managing ? 'work managing' : 'work');
       const head = el('div', null, 'work-head');
       const names = el('div');
       const count = group.chapters.length;
@@ -379,10 +383,21 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
       names.append(el('h2', recent.workKnown ? recent.workTitle : t('ungrouped')),
         el('span', recent.key[0] + ' · ' + saved, 'source'));
       head.append(names);
-      if (!exporting && recent.workKnown) head.append(favoriteButton(workKey, workStar));
+      if (recent.workKnown && managing) {
+        head.prepend(management.workCheck(group));
+        head.append(management.renameButton(workKey, recent.workTitle));
+      } else if (!exporting && recent.workKnown) head.append(favoriteButton(workKey, workStar));
       article.append(head);
       for (const chapter of group.chapters.sort(chaptersInOrder)) {
         const row = el('div', null, 'chapter-row');
+        const count = el('span', countText(chapter), 'count');
+        if (managing) {
+          const checkbox = management.chapterCheck(chapter);
+          const link = shelfChapterLink(chapter, checkbox.firstChild.id);
+          row.append(checkbox, link, count, management.renameButton(chapter.key, chapter.chapterTitle));
+          article.append(row);
+          continue;
+        }
         const action = exporting ? el('input') : favoriteButton(chapter.key, chapter.favorite, novel);
         if (exporting) {
           action.type = 'checkbox';
@@ -391,7 +406,7 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
         const link = shelfChapterLink(chapter, exporting ? action.id : null);
         link.id = 'title-' + action.id;
         action.setAttribute(exporting ? 'aria-labelledby' : 'aria-describedby', link.id);
-        row.append(link, el('span', countText(chapter), 'count'), exporting ? exportCheckbox(chapter, action) : action);
+        row.append(link, count, exporting ? exportCheckbox(chapter, action) : action);
         article.append(row);
       }
       frag.append(article);
@@ -405,6 +420,7 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
     const books = $('books');
     const focusedId = books.contains(document.activeElement) && document.activeElement.id;
     books.replaceChildren(frag);
+    if (managing) management.finishRender();
     if (exporting) {
       const visible = new Set(exportRows.map(({ checkbox }) => checkbox.id));
       const previousCount = selectedChapters.size;
@@ -423,7 +439,7 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
       updateExportControls();
     }
     if (focusedId) {
-      const nextFocus = $(focusedId) || $(exporting ? 'export-tab' : starred ? 'star-tab' : 'all-tab');
+      const nextFocus = $(focusedId) || $(managing ? 'manage-tab' : exporting ? 'export-tab' : starred ? 'star-tab' : 'all-tab');
       nextFocus.focus({ preventScroll: true });
     }
   }
@@ -627,12 +643,14 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
     const novels = hash === 'novels';
     const starred = hash === 'favorites';
     const exporting = hash === 'export';
+    const managing = hash === 'manage';
     if (reset) {
       disposeNovel?.();
       notify();
       disposePages();
       disposeNovel = undefined;
-      if (exporting !== !$('export-tools').hidden) $('books').replaceChildren();
+      if (exporting !== !$('export-tools').hidden || managing !== !$('manage-tools').hidden) $('books').replaceChildren();
+      management.reset();
       clearPreparedZip();
       selectedChapters.clear();
       exportRows = [];
@@ -644,6 +662,7 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
     $('reader').hidden = !reading;
     $('storage').hidden = !storage;
     $('export-tools').hidden = !exporting;
+    $('manage-tools').hidden = !managing;
     themePicker.parentElement.hidden = reading;
     if (reading && reset) {
       $('chapter-head').replaceChildren(el('h1', t('loadingChapter')));
@@ -697,13 +716,13 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
           novelTab.hidden = novels;
           document.querySelector('.title-row h1').textContent = t(novels ? 'novelShelf' : 'siteLibrary');
         }
-        if (!exporting) shelfHash = location.hash || routePrefix + 'shelf';
+        if (!exporting && !managing) shelfHash = location.hash || routePrefix + 'shelf';
         $('usage').textContent = size(used) + ' / ' + size(limit);
-        for (const [id, active] of [['all-tab', !starred && !exporting && !novels], ['star-tab', starred], ['export-tab', exporting]]) {
+        for (const [id, active] of [['all-tab', !starred && !exporting && !novels && !managing], ['star-tab', starred], ['export-tab', exporting], ['manage-tab', managing]]) {
           if (active) $(id).setAttribute('aria-current', 'page');
           else $(id).removeAttribute('aria-current');
         }
-        showBooks(data, starred, exporting, novels);
+        showBooks(data, starred, exporting, novels, managing);
       }
     } catch (error) {
       if (version === token) {
@@ -741,6 +760,11 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
       return;
     }
     if (location.hash.startsWith(routePrefix + 'read/')) {
+      if (detail.kind === 'removed' && activeKey &&
+          detail.evicted?.some(key => indexedDB.cmp(key, activeKey) === 0)) {
+        void render();
+        return;
+      }
       // Avoid losing the reading position when background transfers arrive.
       if (activeKey && detail.kind === 'saved' && activeKey[0] === detail.site &&
           activeKey[1] === detail.workId && activeKey[2] === detail.chapterId) {

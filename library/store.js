@@ -7,6 +7,8 @@ let opening;
 let useImageBytes = false;
 
 function catalogKey(workId) { return ['novelCatalog', workId]; }
+function workTitleKey([site, workId]) { return ['workTitle', site, workId]; }
+function workChapters(key) { return IDBKeyRange.bound(key, [...key, []], true, true); }
 function catalogBytes(entries) { return new TextEncoder().encode(JSON.stringify(entries)).byteLength; }
 function emptyState() { return { used: 0, limit: DEFAULT_LIMIT, clock: 0 }; }
 
@@ -106,8 +108,62 @@ function indices(key) {
   return IDBKeyRange.bound([...key, 1], [...key, Number.MAX_SAFE_INTEGER]);
 }
 
-// Select the complete set of victims before deleting anything. The read-write
-// transaction serializes selection, byte accounting and the actual Blob write.
+// Explicit removals and capacity evictions release the same records, in the
+// same transaction. A work being saved can retain its title and novel catalog
+// even when making room requires replacing its last existing chapter.
+function removeStoredChapters(tables, state, chapters, candidates, required, incomingKey, keepNovelWork) {
+  const remainingWorks = new Map();
+  const remainingNovels = new Map();
+  const incomingWork = incomingKey && JSON.stringify(incomingKey.slice(0, 2));
+  for (const chapter of chapters) {
+    if (chapter.workKnown) {
+      const id = JSON.stringify(chapter.key.slice(0, 2));
+      remainingWorks.set(id, (remainingWorks.get(id) || 0) + 1);
+    }
+    if (chapter.kind === 'novel') remainingNovels.set(chapter.key[1], (remainingNovels.get(chapter.key[1]) || 0) + 1);
+  }
+  const victims = [];
+  const emptyWorks = [];
+  const catalogs = [];
+  let bytes = 0;
+  for (const chapter of candidates) {
+    victims.push(chapter.key);
+    bytes += chapter.bytes;
+    if (chapter.workKnown) {
+      const workKey = chapter.key.slice(0, 2);
+      const id = JSON.stringify(workKey);
+      const count = remainingWorks.get(id) - 1;
+      remainingWorks.set(id, count);
+      if (!count && id !== incomingWork) emptyWorks.push(workKey);
+    }
+    const workId = chapter.key[1];
+    if (chapter.kind === 'novel' && workId !== keepNovelWork) {
+      const count = remainingNovels.get(workId) - 1;
+      remainingNovels.set(workId, count);
+      if (!count && Object.hasOwn(state.catalogs || {}, workId)) {
+        catalogs.push(workId);
+        bytes += state.catalogs[workId];
+      }
+    }
+    if (required && bytes >= required) break;
+  }
+  if (bytes < required) throw new Error(t('insufficientStorage'));
+  for (const key of victims) {
+    tables.chapters.delete(key);
+    tables.pages.delete(indices(key));
+  }
+  for (const workKey of emptyWorks) {
+    tables.favoriteWorks.delete(workKey);
+    tables.settings.delete(workTitleKey(workKey));
+  }
+  for (const workId of catalogs) {
+    tables.settings.delete(catalogKey(workId));
+    delete state.catalogs[workId];
+  }
+  state.used -= bytes;
+  return victims;
+}
+
 async function makeRoom(tables, state, required, skipKey, keepNovelWork) {
   if (required <= 0) return [];
   const [chapters, favorites] = await Promise.all([
@@ -118,38 +174,7 @@ async function makeRoom(tables, state, required, skipKey, keepNovelWork) {
     !chapter.favorite && !(chapter.workKnown && protectedWorks.has(JSON.stringify(chapter.key.slice(0, 2)))) &&
     (!skipKey || indexedDB.cmp(chapter.key, skipKey) !== 0)
   ).sort((a, b) => a.lastRead - b.lastRead);
-  const remaining = new Map();
-  for (const chapter of chapters) {
-    if (chapter.kind === 'novel') remaining.set(chapter.key[1], (remaining.get(chapter.key[1]) || 0) + 1);
-  }
-  const victims = [];
-  const catalogs = [];
-  let bytes = 0;
-  for (const chapter of candidates) {
-    victims.push(chapter.key);
-    bytes += chapter.bytes;
-    const workId = chapter.key[1];
-    if (chapter.kind === 'novel' && workId !== keepNovelWork) {
-      const count = remaining.get(workId) - 1;
-      remaining.set(workId, count);
-      if (!count && Object.hasOwn(state.catalogs || {}, workId)) {
-        catalogs.push(workId);
-        bytes += state.catalogs[workId];
-      }
-    }
-    if (bytes >= required) break;
-  }
-  if (bytes < required) throw new Error(t('insufficientStorage'));
-  for (const key of victims) {
-    tables.chapters.delete(key);
-    tables.pages.delete(indices(key));
-  }
-  for (const workId of catalogs) {
-    tables.settings.delete(catalogKey(workId));
-    delete state.catalogs[workId];
-  }
-  state.used -= bytes;
-  return victims;
+  return removeStoredChapters(tables, state, chapters, candidates, required, skipKey, keepNovelWork);
 }
 
 function title(value, fallback) {
@@ -163,9 +188,10 @@ export async function putPage(page, blob) {
   function save(image) {
     return transaction(stores, 'readwrite', async tables => {
       const pageKey = [...key, page.index];
-      const [state, previous, present] = await Promise.all([
+      const [state, previous, present, customWorkTitle] = await Promise.all([
         readState(tables.settings), request(tables.chapters.get(key)),
-        request(page.confirmedSource ? tables.pages.get(pageKey) : tables.pages.getKey(pageKey))
+        request(page.confirmedSource ? tables.pages.get(pageKey) : tables.pages.getKey(pageKey)),
+        key[1] && request(tables.settings.get(workTitleKey(key)))
       ]);
       const chapter = previous || { key, favorite: false, count: 0, bytes: 0, total: null };
       const imageUrl = title(page.imageUrl, '');
@@ -191,8 +217,8 @@ export async function putPage(page, blob) {
         state.imageRevision = (state.imageRevision || 0) + 1;
         chapter.imageRevision = state.imageRevision;
       }
-      chapter.workTitle = title(page.workTitle, chapter.workTitle || key[1]);
-      chapter.chapterTitle = title(page.chapterTitle, chapter.chapterTitle || key[2]);
+      chapter.workTitle = customWorkTitle || title(page.workTitle, chapter.workTitle || key[1]);
+      if (!chapter.chapterTitleEdited) chapter.chapterTitle = title(page.chapterTitle, chapter.chapterTitle || key[2]);
       if (typeof page.chapterSubtitle === 'string') chapter.chapterSubtitle = page.chapterSubtitle;
       chapter.chapterUrl = title(page.chapterUrl, chapter.chapterUrl || '');
       chapter.workKnown = !!key[1] && (page.workKnown ?? chapter.workKnown ?? true);
@@ -248,15 +274,16 @@ export async function putNovelChapter(novel, paragraphs) {
   const key = [novel.site, novel.workId, novel.chapterId];
   const bytes = new TextEncoder().encode(JSON.stringify(paragraphs)).byteLength;
   return transaction(stores, 'readwrite', async tables => {
-    const [state, previous] = await Promise.all([
-      readState(tables.settings), request(tables.chapters.get(key))
+    const [state, previous, customWorkTitle] = await Promise.all([
+      readState(tables.settings), request(tables.chapters.get(key)), request(tables.settings.get(workTitleKey(key)))
     ]);
     if (bytes > state.limit) throw new Error(t('chapterTooLarge'));
     const delta = bytes - (previous?.bytes || 0);
     const evicted = await makeRoom(tables, state, state.used + delta - state.limit, key, novel.workId);
     const chapter = {
       key, kind: 'novel', workKnown: true, favorite: previous?.favorite ?? false,
-      workTitle: novel.workTitle, chapterTitle: novel.chapterTitle, order: novel.order, bytes
+      workTitle: customWorkTitle || novel.workTitle, chapterTitleEdited: !!previous?.chapterTitleEdited,
+      chapterTitle: previous?.chapterTitleEdited ? previous.chapterTitle : novel.chapterTitle, order: novel.order, bytes
     };
     // A novel chapter has one text record. The existing compound key range
     // lets the same eviction transaction remove either text or image records.
@@ -414,12 +441,50 @@ export async function setLimit(bytes) {
   });
 }
 
+export async function renameShelfItem(key, value) {
+  const name = title(value, '');
+  if (!name) throw new Error(t('emptyTitle'));
+  return transaction(['chapters', 'settings'], 'readwrite', async ({chapters, settings}) => {
+    if (key.length === 2) {
+      const saved = (await request(chapters.getAll(workChapters(key)))).filter(chapter => chapter.workKnown);
+      if (!saved.length) throw new Error(t('noWork'));
+      settings.put(name, workTitleKey(key));
+      for (const chapter of saved) {
+        chapter.workTitle = name;
+        chapters.put(chapter, chapter.key);
+      }
+    } else {
+      const chapter = await request(chapters.get(key));
+      if (!chapter) throw new Error(t('chapterRemoved'));
+      chapter.chapterTitle = name;
+      chapter.chapterTitleEdited = true;
+      chapters.put(chapter, key);
+    }
+  });
+}
+
+export async function removeShelfChapters(keys) {
+  const selected = new Set(keys.map(key => JSON.stringify(key)));
+  if (!selected.size) return 0;
+  return transaction(stores, 'readwrite', async tables => {
+    const [chapters, state] = await Promise.all([request(tables.chapters.getAll()), readState(tables.settings)]);
+    const candidates = chapters.filter(chapter => selected.has(JSON.stringify(chapter.key)));
+    if (!candidates.length) return 0;
+    removeStoredChapters(tables, state, chapters, candidates, 0);
+    tables.settings.put(state, 'storage');
+    return candidates.length;
+  });
+}
+
 export async function setFavorite(key, enabled) {
   return transaction(['chapters', 'favoriteWorks'], 'readwrite', async tables => {
     if (key.length === 2) {
       if (!key[1]) throw new Error(t('noWork'));
-      if (enabled) tables.favoriteWorks.put(true, key);
-      else tables.favoriteWorks.delete(key);
+      if (enabled) {
+        const saved = await request(tables.chapters.getAll(workChapters(key)));
+        if (!saved.some(chapter => chapter.workKnown)) throw new Error(t('noWork'));
+        tables.favoriteWorks.put(true, key);
+      } else tables.favoriteWorks.delete(key);
       return;
     }
     const chapter = await request(tables.chapters.get(key));

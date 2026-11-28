@@ -8,7 +8,7 @@ async function readCzbooksPage(url, signal) {
   return new DOMParser().parseFromString(await response.text(), 'text/html');
 }
 
-function czbooksParagraphs(doc) {
+function czbooksParagraphs(doc, chapterTitle) {
   const body = doc.querySelector('.chapter-detail .content');
   if (!body) throw new Error('找不到小說正文');
   const clean = body.cloneNode(true);
@@ -16,8 +16,6 @@ function czbooksParagraphs(doc) {
   for (const br of clean.querySelectorAll('br')) br.replaceWith('\n');
   for (const block of clean.querySelectorAll('p,div')) block.after('\n');
   const paragraphs = clean.textContent.split(/\n+/).map(line => line.trim()).filter(Boolean);
-  const chapterTitle = doc.querySelector('.chapter-detail h1.name')?.textContent.trim()
-    .replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '');
   if (chapterTitle && paragraphs[0] === chapterTitle) paragraphs.shift();
   if (/^[（(]本章完[）)]$/.test(paragraphs.at(-1))) paragraphs.pop();
   if (!paragraphs.length) throw new Error('小說正文是空的');
@@ -52,12 +50,17 @@ function czbooksLoader(workId, workTitle, chapterId, root, saveCatalog) {
       if (cached) return cached;
     }
     if (!navigator.onLine && chapter.id !== chapterId) throw new Error('離線時無法下載本章。');
-    const paragraphs = czbooksParagraphs(chapter.id === chapterId ? root : await readCzbooksPage(chapter.url, abortSignal));
+    const doc = chapter.id === chapterId ? root : await readCzbooksPage(chapter.url, abortSignal);
+    const heading = doc.querySelector('.chapter-detail h1.name')?.textContent.trim() || '';
+    const headingTitle = heading.replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '');
+    const paragraphs = czbooksParagraphs(doc, headingTitle);
     abortSignal.throwIfAborted();
     try {
       const evicted = await putNovelChapter({
-        site: CZBOOKS_SITE, workId, chapterId: chapter.id, workTitle,
-        chapterTitle: chapter.title, order: chapter.order
+        site: CZBOOKS_SITE, workId, chapterId: chapter.id,
+        workTitle: workTitle || /^《([^》]+)》/.exec(heading)?.[1] || workId,
+        chapterTitle: chapter.catalogTitle || (workTitle ? chapter.title : headingTitle || chapter.id),
+        order: chapter.order
       }, paragraphs);
       getShelfEvents().announce({kind: 'novel-saved', evicted});
     } catch (error) {
@@ -183,6 +186,11 @@ function showNovelReader(source, request, onClose) {
 
 function openShelfNovel(chapter, related, close) {
   const [site, workId, initialChapter] = chapter.key;
+  const editedTitles = new Map(related.filter(item => item.chapterTitleEdited)
+    .map(item => [item.key[2], item.chapterTitle]));
+  const catalogTitles = entries => entries.map(item => ({
+    ...item, catalogTitle: item.title, title: editedTitles.get(item.id) || item.title
+  }));
   return showNovelReader({
     chapters: related.map(item => ({id: item.key[2], title: item.chapterTitle, order: item.order,
       url: new URL('/n/' + encodeURIComponent(workId) + '/' + encodeURIComponent(item.key[2]), location.origin).href})),
@@ -192,15 +200,16 @@ function openShelfNovel(chapter, related, close) {
     storageKey: czbooksNovelStorageKey(workId),
     closeLabel: t('backToLibrary'),
     cacheFailure: t('novelCacheFailed'),
-    loadChapter: czbooksLoader(workId, chapter.workTitle),
+    // Cache publisher metadata when an open reader fetches a removed chapter again.
+    loadChapter: czbooksLoader(workId),
     partialCatalog: true,
     async refreshCatalog(signal, update) {
       const saved = await readNovelCatalog(workId).catch(() => null);
       if (signal.aborted) return;
-      if (saved?.length) update(saved);
+      if (saved?.length) update(catalogTitles(saved));
       const bookUrl = new URL('/n/' + encodeURIComponent(workId), location.origin);
       await refreshCzbooksCatalog(bookUrl, workId, signal, async fresh => {
-        update(fresh);
+        update(catalogTitles(fresh));
         await saveNovelCatalog(workId, fresh);
       });
     },

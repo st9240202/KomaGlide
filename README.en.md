@@ -21,9 +21,11 @@ Each site origin has its own library with a default limit of 1 GiB. Storage limi
 
 The script loads the library interface directly. After restarting Gear or Chrome, the browser still needs to open a page on the site to run the script. A bookmark may fail to open the library from a cold start in airplane mode. Once the library is open, it can read saved pages directly from the device.
 
+Open **Manage** to rename saved comics, novels, or individual chapters. Select a work to include all its saved chapters, or choose chapters individually. Choose **Remove selected**, review the list, and confirm with **Remove** to free their local storage.
+
 ## Change the Interface Language
 
-The default language is Traditional Chinese. Open the KomaGlide library and use **Language** at the top to choose 繁體中文, 日本語, English, or 简体中文. This setting applies to the library, reader, and script menu across comic sites in the same script manager. Reload any open comic tabs to apply the change. Work and chapter titles come from the original site.
+The default language is Traditional Chinese. Open the KomaGlide library and use **Language** at the top to choose 繁體中文, 日本語, English, or 简体中文. This setting applies to the library, reader, and script menu across comic sites in the same script manager. Reload any open comic tabs to apply the change. Work and chapter titles default to the names on the original site.
 
 ## Reader Controls
 

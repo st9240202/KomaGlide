@@ -1188,8 +1188,11 @@
       overlay.append(...settingsExtras, chapterActions);
       trackFloatingViewport(bufferProgress, controller.signal);
       getShelfEvents().changes.addEventListener('change', ({detail}) => {
-        if (detail.kind === 'limit' || (detail.kind === 'saved' && detail.workId === group.chapter.workId &&
-            detail.chapterId === group.chapter.chapterId)) scheduleBufferProgress();
+        const {workId, chapterId} = group.chapter;
+        if (detail.kind === 'limit' || (detail.kind === 'saved' && detail.workId === workId && detail.chapterId === chapterId) ||
+            detail.evicted?.some(([site, work, id]) => site === location.origin && work === (workId || '') && id === chapterId)) {
+          scheduleBufferProgress();
+        }
       }, {signal:controller.signal});
       controls = mountReaderControls(overlay, {
         mode, theme, direction, tapToTurn, thumbnailSize, keyTarget:overlay, themeTarget:overlay, tapTarget:pane, onMode:changeMode,
@@ -1548,8 +1551,12 @@
           failures.delete(key);
         } catch (err) {
           const attempts = (failures.get(key)?.attempts || 0) + 1;
-          failures.set(key, {page, attempts, error: String(err.message), retryAt: Date.now() + 2500 * attempts});
-          if (attempts < 3) setTimeout(schedule, 2600 * attempts);
+          const failure = {page, attempts, error: String(err.message), retryAt: Date.now() + 2500 * attempts,
+            waitingForSpace: err.name === 'QuotaExceededError' || err.message === t('insufficientStorage')};
+          failures.set(key, failure);
+          if (attempts < 3) setTimeout(() => {
+            if (failures.get(key) === failure && isCurrentChapter(page)) schedule();
+          }, 2600 * attempts);
           console.warn('[KomaGlide]', err.message);
         } finally { pending.delete(key); }
       }
@@ -1600,9 +1607,22 @@
       if (!controls) {
         controls = sourceReader();
         getShelfEvents().changes.addEventListener('change', ({detail}) => {
-          for (const [site, workId, chapterId] of detail.evicted || []) {
+          if (detail.evicted?.length) {
+            const evicted = new Set(detail.evicted.map(key => JSON.stringify(key)));
+            const includes = page => evicted.has(JSON.stringify([page.site, page.workId || '', page.chapterId]));
             for (const [id, page] of saved) {
-              if (page.site === site && (page.workId || '') === workId && page.chapterId === chapterId) saved.delete(id);
+              if (includes(page)) saved.delete(id);
+            }
+            if (detail.kind === 'removed') {
+              let retry = false;
+              for (const [id, failure] of failures) {
+                if (includes(failure.page)) failures.delete(id);
+                else if (failure.waitingForSpace) {
+                  failures.delete(id);
+                  if (isCurrentChapter(failure.page)) retry = true;
+                }
+              }
+              if (retry) schedule();
             }
           }
           if (detail.kind === 'saved' && detail.index) {

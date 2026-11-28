@@ -110,6 +110,48 @@ async function verifyStore(page) {
   });
 }
 
+async function verifyManagedNovel(page, reader) {
+  const context = page.context();
+  await page.evaluate(async ({novelKey, catalog, titles}) => {
+    const {DEFAULT_LIMIT, putNovelChapter, renameShelfItem, saveNovelCatalog, setLimit} = await import('/store.js');
+    await setLimit(DEFAULT_LIMIT);
+    const [site, workId] = novelKey;
+    const entries = titles.map((title, index) => ({
+      id: 'c' + (index + 1), title, order: index + 1, url: catalog + '/c' + (index + 1)
+    }));
+    for (const {id, title, order} of [entries[0], entries[2]]) {
+      await putNovelChapter({site, workId, chapterId: id, workTitle: '潮汐小說', chapterTitle: title, order}, [title]);
+    }
+    entries[1].title = '舊目錄第二章';
+    await saveNovelCatalog(workId, entries);
+    await renameShelfItem(novelKey, '我的潮汐小說');
+    await renameShelfItem([...novelKey, 'c3'], '我的回港');
+  }, {novelKey, catalog, titles});
+  await context.setOffline(true);
+  await page.getByRole('link', {name: '全部作品', exact: true}).click();
+  await page.getByRole('heading', {name: '我的潮汐小說', exact: true}).waitFor();
+  await page.getByRole('link', {name: '潮聲', exact: true}).click();
+  await reader.getByRole('heading', {name: '潮聲', exact: true}).waitFor();
+  await reader.getByRole('button', {name: '目錄', exact: true}).click();
+  const toc = reader.locator('#mobile-toc');
+  await toc.getByRole('button', {name: /舊目錄第二章/}).waitFor();
+  await toc.getByRole('button', {name: /我的回港/}).waitFor();
+  await context.setOffline(false);
+  await toc.getByRole('button', {name: /候船室/}).waitFor();
+  // A reader already open during removal can download a chapter again.
+  await page.evaluate(async novelKey => {
+    const {removeShelfChapters} = await import('/store.js');
+    await removeShelfChapters(['c1', 'c3'].map(id => [...novelKey, id]));
+  }, novelKey);
+  await toc.getByRole('button', {name: /我的回港/}).click();
+  await reader.getByText(body(3)).waitFor();
+  const names = await page.evaluate(async novelKey => {
+    const {chapter} = await (await import('/store.js')).readChapter([...novelKey, 'c3']);
+    return [chapter.workTitle, chapter.chapterTitle];
+  }, novelKey);
+  assert.deepEqual(names, ['潮汐小說', '回港']);
+}
+
 async function run(ios) {
   const options = {viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true,
     ...(ios ? {userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS like Mac OS X) AppleWebKit/605.1.15"} : {})};
@@ -266,7 +308,8 @@ async function run(ios) {
     assert.equal(await page.getByRole('checkbox').count(), 0);
     await context.setOffline(false);
     await verifyStore(page);
-    console.log('Czbooks cache, offline reader, original chapter order, favorites, quota, and comic ZIP exclusion passed');
+    await verifyManagedNovel(page, reader);
+    console.log('Czbooks cache, offline reader, original chapter order, favorites, quota, comic ZIP exclusion, and managed titles passed');
   } finally {
     await browser.close();
   }

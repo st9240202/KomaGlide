@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.44
+// @version      0.7.45
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -92,6 +92,22 @@ const translations = {
   libraryFilters: ['書庫篩選', 'Library filters', '本棚の絞り込み', '书库筛选'],
   allWorks: ['全部作品', 'All Works', 'すべての作品', '全部作品'],
   favorites: ['收藏', 'Favorites', 'お気に入り', '收藏'],
+  manageLibrary: ['管理', 'Manage', '管理', '管理'],
+  renameItem: ['重新命名', 'Rename', '名前を変更', '重命名'],
+  renameWork: ['重新命名作品', 'Rename work', '作品名を変更', '重命名作品'],
+  renameChapter: ['重新命名章節', 'Rename chapter', '章の名前を変更', '重命名章节'],
+  itemTitle: ['名稱', 'Name', '名前', '名称'],
+  emptyTitle: ['請輸入名稱。', 'Enter a name.', '名前を入力してください。', '请输入名称。'],
+  saveName: ['儲存名稱', 'Save name', '名前を保存', '保存名称'],
+  nameSaved: ['已儲存新名稱。', 'Name saved.', '名前を保存しました。', '已保存新名称。'],
+  selectWork: ['選取《{name}》的所有章節', 'Select all chapters of {name}', '「{name}」のすべての章を選択', '选择《{name}》的所有章节'],
+  manageSelected: ['已選 {count} 個章節', 'Chapters selected: {count}', '{count} 章を選択中', '已选 {count} 个章节'],
+  removeSelected: ['移除所選', 'Remove selected', '選択した章を削除', '移除所选'],
+  removeHeading: ['移除所選的 {count} 個章節？', 'Remove selected chapters ({count})?', '選択した {count} 章を削除しますか？', '移除所选的 {count} 个章节？'],
+  removeHint: ['選取章節的離線內容與收藏將從本機移除。這項操作無法復原。', 'This permanently removes the selected chapters and their favorites from this library.', '選択した章のオフラインデータとお気に入りをこの本棚から削除します。元に戻すことはできません。', '所选章节的离线内容与收藏将从本机移除。此操作无法撤销。'],
+  confirmRemove: ['確認移除', 'Remove', '削除する', '确认移除'],
+  chaptersRemoved: ['已移除 {count} 個章節。', 'Chapters removed: {count}.', '{count} 章を削除しました。', '已移除 {count} 个章节。'],
+  cancelAction: ['取消', 'Cancel', 'キャンセル', '取消'],
   exportMode: ['匯出模式', 'Export Mode', 'エクスポート', '导出模式'],
   exportSelectAll: ['全選', 'Select All', 'すべて選択', '全选'],
   exportClear: ['清除選取', 'Clear Selection', '選択を解除', '清除选择'],
@@ -278,6 +294,8 @@ let opening;
 let useImageBytes = false;
 
 function catalogKey(workId) { return ['novelCatalog', workId]; }
+function workTitleKey([site, workId]) { return ['workTitle', site, workId]; }
+function workChapters(key) { return IDBKeyRange.bound(key, [...key, []], true, true); }
 function catalogBytes(entries) { return new TextEncoder().encode(JSON.stringify(entries)).byteLength; }
 function emptyState() { return { used: 0, limit: DEFAULT_LIMIT, clock: 0 }; }
 
@@ -377,8 +395,62 @@ function indices(key) {
   return IDBKeyRange.bound([...key, 1], [...key, Number.MAX_SAFE_INTEGER]);
 }
 
-// Select the complete set of victims before deleting anything. The read-write
-// transaction serializes selection, byte accounting and the actual Blob write.
+// Explicit removals and capacity evictions release the same records, in the
+// same transaction. A work being saved can retain its title and novel catalog
+// even when making room requires replacing its last existing chapter.
+function removeStoredChapters(tables, state, chapters, candidates, required, incomingKey, keepNovelWork) {
+  const remainingWorks = new Map();
+  const remainingNovels = new Map();
+  const incomingWork = incomingKey && JSON.stringify(incomingKey.slice(0, 2));
+  for (const chapter of chapters) {
+    if (chapter.workKnown) {
+      const id = JSON.stringify(chapter.key.slice(0, 2));
+      remainingWorks.set(id, (remainingWorks.get(id) || 0) + 1);
+    }
+    if (chapter.kind === 'novel') remainingNovels.set(chapter.key[1], (remainingNovels.get(chapter.key[1]) || 0) + 1);
+  }
+  const victims = [];
+  const emptyWorks = [];
+  const catalogs = [];
+  let bytes = 0;
+  for (const chapter of candidates) {
+    victims.push(chapter.key);
+    bytes += chapter.bytes;
+    if (chapter.workKnown) {
+      const workKey = chapter.key.slice(0, 2);
+      const id = JSON.stringify(workKey);
+      const count = remainingWorks.get(id) - 1;
+      remainingWorks.set(id, count);
+      if (!count && id !== incomingWork) emptyWorks.push(workKey);
+    }
+    const workId = chapter.key[1];
+    if (chapter.kind === 'novel' && workId !== keepNovelWork) {
+      const count = remainingNovels.get(workId) - 1;
+      remainingNovels.set(workId, count);
+      if (!count && Object.hasOwn(state.catalogs || {}, workId)) {
+        catalogs.push(workId);
+        bytes += state.catalogs[workId];
+      }
+    }
+    if (required && bytes >= required) break;
+  }
+  if (bytes < required) throw new Error(t('insufficientStorage'));
+  for (const key of victims) {
+    tables.chapters.delete(key);
+    tables.pages.delete(indices(key));
+  }
+  for (const workKey of emptyWorks) {
+    tables.favoriteWorks.delete(workKey);
+    tables.settings.delete(workTitleKey(workKey));
+  }
+  for (const workId of catalogs) {
+    tables.settings.delete(catalogKey(workId));
+    delete state.catalogs[workId];
+  }
+  state.used -= bytes;
+  return victims;
+}
+
 async function makeRoom(tables, state, required, skipKey, keepNovelWork) {
   if (required <= 0) return [];
   const [chapters, favorites] = await Promise.all([
@@ -389,38 +461,7 @@ async function makeRoom(tables, state, required, skipKey, keepNovelWork) {
     !chapter.favorite && !(chapter.workKnown && protectedWorks.has(JSON.stringify(chapter.key.slice(0, 2)))) &&
     (!skipKey || indexedDB.cmp(chapter.key, skipKey) !== 0)
   ).sort((a, b) => a.lastRead - b.lastRead);
-  const remaining = new Map();
-  for (const chapter of chapters) {
-    if (chapter.kind === 'novel') remaining.set(chapter.key[1], (remaining.get(chapter.key[1]) || 0) + 1);
-  }
-  const victims = [];
-  const catalogs = [];
-  let bytes = 0;
-  for (const chapter of candidates) {
-    victims.push(chapter.key);
-    bytes += chapter.bytes;
-    const workId = chapter.key[1];
-    if (chapter.kind === 'novel' && workId !== keepNovelWork) {
-      const count = remaining.get(workId) - 1;
-      remaining.set(workId, count);
-      if (!count && Object.hasOwn(state.catalogs || {}, workId)) {
-        catalogs.push(workId);
-        bytes += state.catalogs[workId];
-      }
-    }
-    if (bytes >= required) break;
-  }
-  if (bytes < required) throw new Error(t('insufficientStorage'));
-  for (const key of victims) {
-    tables.chapters.delete(key);
-    tables.pages.delete(indices(key));
-  }
-  for (const workId of catalogs) {
-    tables.settings.delete(catalogKey(workId));
-    delete state.catalogs[workId];
-  }
-  state.used -= bytes;
-  return victims;
+  return removeStoredChapters(tables, state, chapters, candidates, required, skipKey, keepNovelWork);
 }
 
 function title(value, fallback) {
@@ -434,9 +475,10 @@ async function putPage(page, blob) {
   function save(image) {
     return transaction(stores, 'readwrite', async tables => {
       const pageKey = [...key, page.index];
-      const [state, previous, present] = await Promise.all([
+      const [state, previous, present, customWorkTitle] = await Promise.all([
         readState(tables.settings), request(tables.chapters.get(key)),
-        request(page.confirmedSource ? tables.pages.get(pageKey) : tables.pages.getKey(pageKey))
+        request(page.confirmedSource ? tables.pages.get(pageKey) : tables.pages.getKey(pageKey)),
+        key[1] && request(tables.settings.get(workTitleKey(key)))
       ]);
       const chapter = previous || { key, favorite: false, count: 0, bytes: 0, total: null };
       const imageUrl = title(page.imageUrl, '');
@@ -462,8 +504,8 @@ async function putPage(page, blob) {
         state.imageRevision = (state.imageRevision || 0) + 1;
         chapter.imageRevision = state.imageRevision;
       }
-      chapter.workTitle = title(page.workTitle, chapter.workTitle || key[1]);
-      chapter.chapterTitle = title(page.chapterTitle, chapter.chapterTitle || key[2]);
+      chapter.workTitle = customWorkTitle || title(page.workTitle, chapter.workTitle || key[1]);
+      if (!chapter.chapterTitleEdited) chapter.chapterTitle = title(page.chapterTitle, chapter.chapterTitle || key[2]);
       if (typeof page.chapterSubtitle === 'string') chapter.chapterSubtitle = page.chapterSubtitle;
       chapter.chapterUrl = title(page.chapterUrl, chapter.chapterUrl || '');
       chapter.workKnown = !!key[1] && (page.workKnown ?? chapter.workKnown ?? true);
@@ -519,15 +561,16 @@ async function putNovelChapter(novel, paragraphs) {
   const key = [novel.site, novel.workId, novel.chapterId];
   const bytes = new TextEncoder().encode(JSON.stringify(paragraphs)).byteLength;
   return transaction(stores, 'readwrite', async tables => {
-    const [state, previous] = await Promise.all([
-      readState(tables.settings), request(tables.chapters.get(key))
+    const [state, previous, customWorkTitle] = await Promise.all([
+      readState(tables.settings), request(tables.chapters.get(key)), request(tables.settings.get(workTitleKey(key)))
     ]);
     if (bytes > state.limit) throw new Error(t('chapterTooLarge'));
     const delta = bytes - (previous?.bytes || 0);
     const evicted = await makeRoom(tables, state, state.used + delta - state.limit, key, novel.workId);
     const chapter = {
       key, kind: 'novel', workKnown: true, favorite: previous?.favorite ?? false,
-      workTitle: novel.workTitle, chapterTitle: novel.chapterTitle, order: novel.order, bytes
+      workTitle: customWorkTitle || novel.workTitle, chapterTitleEdited: !!previous?.chapterTitleEdited,
+      chapterTitle: previous?.chapterTitleEdited ? previous.chapterTitle : novel.chapterTitle, order: novel.order, bytes
     };
     // A novel chapter has one text record. The existing compound key range
     // lets the same eviction transaction remove either text or image records.
@@ -685,12 +728,50 @@ async function setLimit(bytes) {
   });
 }
 
+async function renameShelfItem(key, value) {
+  const name = title(value, '');
+  if (!name) throw new Error(t('emptyTitle'));
+  return transaction(['chapters', 'settings'], 'readwrite', async ({chapters, settings}) => {
+    if (key.length === 2) {
+      const saved = (await request(chapters.getAll(workChapters(key)))).filter(chapter => chapter.workKnown);
+      if (!saved.length) throw new Error(t('noWork'));
+      settings.put(name, workTitleKey(key));
+      for (const chapter of saved) {
+        chapter.workTitle = name;
+        chapters.put(chapter, chapter.key);
+      }
+    } else {
+      const chapter = await request(chapters.get(key));
+      if (!chapter) throw new Error(t('chapterRemoved'));
+      chapter.chapterTitle = name;
+      chapter.chapterTitleEdited = true;
+      chapters.put(chapter, key);
+    }
+  });
+}
+
+async function removeShelfChapters(keys) {
+  const selected = new Set(keys.map(key => JSON.stringify(key)));
+  if (!selected.size) return 0;
+  return transaction(stores, 'readwrite', async tables => {
+    const [chapters, state] = await Promise.all([request(tables.chapters.getAll()), readState(tables.settings)]);
+    const candidates = chapters.filter(chapter => selected.has(JSON.stringify(chapter.key)));
+    if (!candidates.length) return 0;
+    removeStoredChapters(tables, state, chapters, candidates, 0);
+    tables.settings.put(state, 'storage');
+    return candidates.length;
+  });
+}
+
 async function setFavorite(key, enabled) {
   return transaction(['chapters', 'favoriteWorks'], 'readwrite', async tables => {
     if (key.length === 2) {
       if (!key[1]) throw new Error(t('noWork'));
-      if (enabled) tables.favoriteWorks.put(true, key);
-      else tables.favoriteWorks.delete(key);
+      if (enabled) {
+        const saved = await request(tables.chapters.getAll(workChapters(key)));
+        if (!saved.some(chapter => chapter.workKnown)) throw new Error(t('noWork'));
+        tables.favoriteWorks.put(true, key);
+      } else tables.favoriteWorks.delete(key);
       return;
     }
     const chapter = await request(tables.chapters.get(key));
@@ -871,6 +952,183 @@ async function makeComicZip(chapters, { signal, progress }) {
 }
 
   
+function mountShelfManagement({ el, notify, announce, messageFor }) {
+  const $ = id => document.getElementById(id);
+  const dialog = $('manage-dialog');
+  const input = $('manage-title');
+  const confirm = $('manage-confirm');
+  const cancel = $('manage-cancel');
+  const all = $('manage-select-all');
+  const remove = $('manage-remove');
+  const selection = new Set();
+  const rows = new Map();
+  const works = [];
+  let editing;
+
+  const idFor = key => key.map(encodeURIComponent).join('/');
+  const number = count => count.toLocaleString(locale);
+
+  function updateControls() {
+    for (const [id, { checkbox }] of rows) checkbox.checked = selection.has(id);
+    for (const { checkbox, ids } of works) {
+      const count = ids.reduce((n, id) => n + Number(selection.has(id)), 0);
+      checkbox.checked = count === ids.length;
+      checkbox.indeterminate = count > 0 && count < ids.length;
+    }
+    all.disabled = !rows.size;
+    all.textContent = t(rows.size && selection.size === rows.size ? 'exportClear' : 'exportSelectAll');
+    remove.disabled = !selection.size;
+    const summary = t('manageSelected', { count: number(selection.size) });
+    if ($('manage-selection').textContent !== summary) $('manage-selection').textContent = summary;
+  }
+
+  function setSelected(ids, checked) {
+    for (const id of ids) {
+      if (checked) selection.add(id);
+      else selection.delete(id);
+    }
+    updateControls();
+  }
+  all.onclick = () => setSelected(rows.keys(), selection.size !== rows.size);
+
+  function checkboxFor(key, name, chapters) {
+    const id = idFor(key);
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.id = 'kg-select-' + id;
+    const isWork = key.length === 2;
+    checkbox.setAttribute('aria-label', isWork ? t('selectWork', { name }) : name);
+    const ids = isWork ? chapters.map(chapter => idFor(chapter.key)) : [id];
+    if (isWork) works.push({ checkbox, ids });
+    else rows.set(id, { checkbox, chapter: chapters[0] });
+    checkbox.onchange = () => setSelected(ids, checkbox.checked);
+    const label = el('label', null, isWork ? 'work-check' : 'manage-check');
+    label.append(checkbox);
+    return label;
+  }
+
+  function openDialog(action, heading) {
+    editing = action;
+    const renaming = !!action.key;
+    $('manage-heading').textContent = heading;
+    $('manage-title-field').hidden = !renaming;
+    input.disabled = !renaming;
+    input.value = action.name || '';
+    input.setCustomValidity('');
+    $('manage-removal').hidden = renaming;
+    $('manage-items').replaceChildren();
+    $('manage-error').hidden = true;
+    confirm.textContent = t(renaming ? 'saveName' : 'confirmRemove');
+    confirm.className = renaming ? 'primary' : 'confirm-remove';
+    confirm.disabled = cancel.disabled = false;
+    if (!renaming) {
+      for (const chapter of action.chapters) {
+        const label = chapter.workKnown ? chapter.workTitle + ' · ' + chapter.chapterTitle : chapter.chapterTitle;
+        $('manage-items').append(el('li', label));
+      }
+    }
+    dialog.showModal();
+    if (renaming) {
+      input.focus();
+      input.select();
+    } else cancel.focus();
+  }
+
+  function renameButton(key, name) {
+    const button = el('button', t('renameItem'), 'rename-item');
+    button.type = 'button';
+    button.id = 'kg-rename-' + idFor(key);
+    const heading = t(key.length === 2 ? 'renameWork' : 'renameChapter');
+    button.setAttribute('aria-label', heading + ' · ' + name);
+    button.onclick = () => openDialog({ key, name, opener: button.id }, heading);
+    return button;
+  }
+
+  remove.onclick = () => {
+    const chapters = [...rows].filter(([id]) => selection.has(id)).map(([, row]) => row.chapter);
+    if (chapters.length) openDialog({ chapters, opener: remove.id }, t('removeHeading', { count: number(chapters.length) }));
+  };
+
+  function closeDialog() {
+    const opener = $(editing?.opener);
+    editing = undefined;
+    dialog.close();
+    (opener?.isConnected && !opener.disabled ? opener : $('manage-tab')).focus({ preventScroll: true });
+  }
+  cancel.onclick = closeDialog;
+  dialog.oncancel = event => {
+    event.preventDefault();
+    if (!editing?.saving) closeDialog();
+  };
+  input.oninput = () => input.setCustomValidity('');
+  $('manage-form').onsubmit = async event => {
+    event.preventDefault();
+    const action = editing;
+    if (!action || action.saving) return;
+    const name = input.value.trim();
+    if (action.key && !name) {
+      input.setCustomValidity(t('emptyTitle'));
+      input.reportValidity();
+      return;
+    }
+    action.saving = true;
+    confirm.disabled = cancel.disabled = input.disabled = true;
+    try {
+      let message;
+      if (action.key) {
+        await renameShelfItem(action.key, name);
+        announce({ kind: 'renamed', key: action.key });
+        message = t('nameSaved');
+      } else {
+        const keys = action.chapters.map(chapter => chapter.key);
+        const count = await removeShelfChapters(keys);
+        announce({ kind: 'removed', evicted: keys });
+        message = t('chaptersRemoved', { count: number(count) });
+      }
+      if (editing !== action) return;
+      if (!action.key) {
+        selection.clear();
+        updateControls();
+      }
+      closeDialog();
+      notify(message, 'success');
+    } catch (error) {
+      if (editing !== action) return;
+      $('manage-error').textContent = messageFor(error);
+      $('manage-error').hidden = false;
+      action.saving = false;
+      input.disabled = !action.key;
+      confirm.disabled = cancel.disabled = false;
+      confirm.focus();
+    }
+  };
+
+  function beginRender() {
+    rows.clear();
+    works.length = 0;
+  }
+
+  return {
+    renameButton, beginRender,
+    workCheck: group => checkboxFor(group.workKey, group.recent.workTitle, group.chapters),
+    chapterCheck: chapter => checkboxFor(chapter.key, chapter.chapterTitle, [chapter]),
+    finishRender() {
+      for (const id of selection) if (!rows.has(id)) selection.delete(id);
+      updateControls();
+    },
+    reset() {
+      if (dialog.open) {
+        editing = undefined;
+        dialog.close();
+      }
+      selection.clear();
+      beginRender();
+      updateControls();
+    }
+  };
+}
+
+
 function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, openNovel, legacyView }) {
   localizeDocument();
   const $ = id => document.getElementById(id);
@@ -955,6 +1213,8 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     notice.hidden = !text;
     return notice;
   }
+
+  const management = mountShelfManagement({ el, notify, announce, messageFor });
 
   async function readStorageProtection(method) {
     try {
@@ -1169,7 +1429,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     updateExportControls();
   };
   $('export-download').onclick = () => { zipClickedAt = Date.now(); };
-  const exportRevision = chapter => JSON.stringify([chapter.key, chapter.imageRevision, chapter.count]);
+  const exportRevision = chapter => JSON.stringify([chapter.key, chapter.imageRevision, chapter.count, chapter.workTitle, chapter.chapterTitle]);
   function clearStaleZip(chapters) {
     if (chapters.some((chapter, i) => !chapter || exportRevision(chapter) !== zipChapters[i])) {
       clearPreparedZip();
@@ -1220,7 +1480,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     }
   };
 
-  function showBooks(data, starred, exporting, novels) {
+  function showBooks(data, starred, exporting, novels, managing) {
     const protectedWorks = new Set(data.favorites.map(key => JSON.stringify(key)));
     const groups = new Map();
     for (const chapter of data.chapters) {
@@ -1235,10 +1495,11 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
       if (chapter.lastRead > group.recent.lastRead) group.recent = chapter;
     }
     exportRows = [];
+    management.beginRender();
     const frag = document.createDocumentFragment();
     for (const group of [...groups.values()].sort((a, b) => b.recent.lastRead - a.recent.lastRead)) {
       const { recent, workKey, workStar } = group;
-      const article = el('article', null, 'work');
+      const article = el('article', null, managing ? 'work managing' : 'work');
       const head = el('div', null, 'work-head');
       const names = el('div');
       const count = group.chapters.length;
@@ -1247,10 +1508,21 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
       names.append(el('h2', recent.workKnown ? recent.workTitle : t('ungrouped')),
         el('span', recent.key[0] + ' · ' + saved, 'source'));
       head.append(names);
-      if (!exporting && recent.workKnown) head.append(favoriteButton(workKey, workStar));
+      if (recent.workKnown && managing) {
+        head.prepend(management.workCheck(group));
+        head.append(management.renameButton(workKey, recent.workTitle));
+      } else if (!exporting && recent.workKnown) head.append(favoriteButton(workKey, workStar));
       article.append(head);
       for (const chapter of group.chapters.sort(chaptersInOrder)) {
         const row = el('div', null, 'chapter-row');
+        const count = el('span', countText(chapter), 'count');
+        if (managing) {
+          const checkbox = management.chapterCheck(chapter);
+          const link = shelfChapterLink(chapter, checkbox.firstChild.id);
+          row.append(checkbox, link, count, management.renameButton(chapter.key, chapter.chapterTitle));
+          article.append(row);
+          continue;
+        }
         const action = exporting ? el('input') : favoriteButton(chapter.key, chapter.favorite, novel);
         if (exporting) {
           action.type = 'checkbox';
@@ -1259,7 +1531,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
         const link = shelfChapterLink(chapter, exporting ? action.id : null);
         link.id = 'title-' + action.id;
         action.setAttribute(exporting ? 'aria-labelledby' : 'aria-describedby', link.id);
-        row.append(link, el('span', countText(chapter), 'count'), exporting ? exportCheckbox(chapter, action) : action);
+        row.append(link, count, exporting ? exportCheckbox(chapter, action) : action);
         article.append(row);
       }
       frag.append(article);
@@ -1273,6 +1545,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     const books = $('books');
     const focusedId = books.contains(document.activeElement) && document.activeElement.id;
     books.replaceChildren(frag);
+    if (managing) management.finishRender();
     if (exporting) {
       const visible = new Set(exportRows.map(({ checkbox }) => checkbox.id));
       const previousCount = selectedChapters.size;
@@ -1291,7 +1564,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
       updateExportControls();
     }
     if (focusedId) {
-      const nextFocus = $(focusedId) || $(exporting ? 'export-tab' : starred ? 'star-tab' : 'all-tab');
+      const nextFocus = $(focusedId) || $(managing ? 'manage-tab' : exporting ? 'export-tab' : starred ? 'star-tab' : 'all-tab');
       nextFocus.focus({ preventScroll: true });
     }
   }
@@ -1495,12 +1768,14 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     const novels = hash === 'novels';
     const starred = hash === 'favorites';
     const exporting = hash === 'export';
+    const managing = hash === 'manage';
     if (reset) {
       disposeNovel?.();
       notify();
       disposePages();
       disposeNovel = undefined;
-      if (exporting !== !$('export-tools').hidden) $('books').replaceChildren();
+      if (exporting !== !$('export-tools').hidden || managing !== !$('manage-tools').hidden) $('books').replaceChildren();
+      management.reset();
       clearPreparedZip();
       selectedChapters.clear();
       exportRows = [];
@@ -1512,6 +1787,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     $('reader').hidden = !reading;
     $('storage').hidden = !storage;
     $('export-tools').hidden = !exporting;
+    $('manage-tools').hidden = !managing;
     themePicker.parentElement.hidden = reading;
     if (reading && reset) {
       $('chapter-head').replaceChildren(el('h1', t('loadingChapter')));
@@ -1565,13 +1841,13 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
           novelTab.hidden = novels;
           document.querySelector('.title-row h1').textContent = t(novels ? 'novelShelf' : 'siteLibrary');
         }
-        if (!exporting) shelfHash = location.hash || routePrefix + 'shelf';
+        if (!exporting && !managing) shelfHash = location.hash || routePrefix + 'shelf';
         $('usage').textContent = size(used) + ' / ' + size(limit);
-        for (const [id, active] of [['all-tab', !starred && !exporting && !novels], ['star-tab', starred], ['export-tab', exporting]]) {
+        for (const [id, active] of [['all-tab', !starred && !exporting && !novels && !managing], ['star-tab', starred], ['export-tab', exporting], ['manage-tab', managing]]) {
           if (active) $(id).setAttribute('aria-current', 'page');
           else $(id).removeAttribute('aria-current');
         }
-        showBooks(data, starred, exporting, novels);
+        showBooks(data, starred, exporting, novels, managing);
       }
     } catch (error) {
       if (version === token) {
@@ -1609,6 +1885,11 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
       return;
     }
     if (location.hash.startsWith(routePrefix + 'read/')) {
+      if (detail.kind === 'removed' && activeKey &&
+          detail.evicted?.some(key => indexedDB.cmp(key, activeKey) === 0)) {
+        void render();
+        return;
+      }
       // Avoid losing the reading position when background transfers arrive.
       if (activeKey && detail.kind === 'saved' && activeKey[0] === detail.site &&
           activeKey[1] === detail.workId && activeKey[2] === detail.chapterId) {
@@ -1691,7 +1972,7 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
     disposeSourceNovel?.();
     disposeSourceNovel = undefined;
     // Keep the existing document and install the shelf just once.
-    const shell = new DOMParser().parseFromString("<!doctype html>\n<html lang=\"zh-Hant\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n  <meta name=\"theme-color\" content=\"#f7f6f2\">\n  <meta name=\"referrer\" content=\"no-referrer\">\n  <link rel=\"icon\" href=\"data:,\">\n  <title>本站書庫 · KomaGlide</title>\n<style>:root {\n  color-scheme: light;\n  font-family: \"DM Sans\", \"PingFang TC\", \"Microsoft JhengHei\", sans-serif;\n  line-height: 1.6;\n  color: var(--ink);\n  background: var(--paper);\n  --ink: #222520;\n  --muted: #586158;\n  --line: #d4d7cd;\n  --accent: #305c46;\n  --paper: #f7f6f2;\n  --panel: #e9ede2;\n  --slot: #edeee7;\n  --field: #fff;\n  --field-border: #9ca79b;\n  --hover: #e3e9df;\n  --active: #d3ded0;\n  --favorite-ink: #23492d;\n  --favorite-fill: #e3ecd7;\n  --favorite-border: #72866a;\n  --on-accent: #fff;\n  --accent-hover: #244432;\n}\n:root[data-reader-theme=\"dark\"] {\n  color-scheme: dark;\n  --ink: #e8ebe5;\n  --muted: #b2baaf;\n  --line: #434c43;\n  --accent: #b3dbbc;\n  --paper: #161a17;\n  --panel: #202721;\n  --slot: #202520;\n  --field: #29302a;\n  --field-border: #798779;\n  --hover: #344238;\n  --active: #415146;\n  --favorite-ink: #c3dfbe;\n  --favorite-fill: #2d3d30;\n  --favorite-border: #798e78;\n  --on-accent: #192d20;\n  --accent-hover: #c5e5cd;\n}\n:root[data-reader-theme=\"dark\"] :focus-visible {\n  outline-color: #a4c790;\n}\n:root[data-reader-theme=\"dark\"] ::selection {\n  background: #416049;\n  color: #f2f5f0;\n}\n* { box-sizing: border-box; }\nbody { margin: 0; }\n[hidden] { display: none !important; }\nbutton, input { font: inherit; }\na { color: inherit; text-underline-offset: .24em; }\na:hover { color: var(--accent); }\nbutton { cursor: pointer; }\nbutton:disabled { opacity: .55; cursor: wait; }\n:focus-visible { outline: 3px solid #6a8552; outline-offset: 3px; }\n::selection { background: #d6e5c4; }\n.masthead { border-bottom: 1px solid var(--line); }\n.topline, main { width: min(100% - 3rem, 64rem); margin-inline: auto; }\n.topline { min-height: 3.35rem; display: flex; align-items: center; justify-content: space-between; gap: .5rem; }\n.masthead-tools { display: flex; min-width: 0; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .25rem .75rem; padding-block: .5rem; }\n.brand { font-family: \"DM Sans\", sans-serif; font-size: 1.2rem; font-weight: 750; letter-spacing: -.035em; text-decoration: none; }\n#offline-state, .source, .count, #usage, .hint, figcaption, .back { color: var(--muted); font-size: .88rem; }\n#offline-state { font-size: .75rem; overflow-wrap: anywhere; }\nmain { padding-block: 3rem 5rem; }\nh1, h2, p, figure { margin: 0; }\nh1, h2 { overflow-wrap: anywhere; line-height: 1.35; }\nh1 { font-size: 2.5rem; letter-spacing: -.025em; }\nh2 { font-size: 1.26rem; }\n.title-row, .work-head, .shelf-tools { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }\n.title-row { margin-bottom: 1.1rem; }\n.title-row h1 { min-width: 0; font-size: clamp(1.8125rem, 3vw, 2.25rem); letter-spacing: .015em; }\n.nav-action, button { border: 1px solid var(--field-border); border-radius: .35rem; background: transparent; padding: .38rem .75rem; color: var(--ink); text-decoration: none; white-space: nowrap; }\n.nav-action { color: var(--muted); font-size: .8125rem; padding: .32rem .56rem; border-color: var(--line); }\n.nav-action:hover, button:enabled:hover { background: var(--hover); }\n.nav-action:active, button:enabled:active { background: var(--active); }\n.shelf-tools { border-bottom: 1px solid var(--line); flex-wrap: wrap; gap: .25rem 1rem; }\n.shelf-tools nav { display: flex; flex-wrap: wrap; column-gap: 1.3rem; }\n.shelf-tools a { display: flex; align-items: center; min-height: 44px; padding-bottom: .375rem; font-size: .875rem; color: var(--muted); text-decoration: none; }\n.shelf-tools a[aria-current] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); font-weight: 700; }\n#usage, .count, figcaption { font-variant-numeric: tabular-nums; }\n#usage, .work .source, .chapter-row .count { font-size: .75rem; }\n.work { padding-top: clamp(1.5rem, 3vw, 2rem); }\n.work-head { margin-bottom: .875rem; }\n.work-head > div { min-width: 0; }\n.work-head h2 {\n  font: 700 clamp(1.9375rem, 3vw, 2.375rem)/1.35 \"Songti TC\", \"Noto Serif TC\", \"PMingLiU\", serif;\n  letter-spacing: .025em;\n}\n.source { overflow-wrap: anywhere; }\n.chapter-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto 44px;\n  align-items: center;\n  column-gap: 1rem;\n  border-top: 1px solid var(--line);\n  padding-block: .75rem;\n}\n.chapter-row:last-child { border-bottom: 1px solid var(--line); }\n.chapter-link { font-weight: 570; overflow-wrap: anywhere; }\n.chapter-row .chapter-link { display: block; min-width: 0; font-size: 1.125rem; line-height: 1.48; font-weight: 650; letter-spacing: .015em; text-decoration: none; }\n.chapter-row .chapter-link:is(:hover, :focus-visible) { color: var(--accent); text-decoration: underline; }\n.chapter-heading { display: flex; align-items: baseline; gap: .625rem; }\n.chapter-heading > span { min-width: 0; }\n.chapter-ordinal { flex: none; max-width: 42%; font-size: .8125rem; font-weight: 500; letter-spacing: normal; color: var(--muted); }\n.chapter-separator { font-size: 0; }\n.chapter-subtitle { display: block; color: var(--muted); font-size: .88rem; font-weight: normal; overflow-wrap: anywhere; }\n.favorite { color: var(--muted); font-size: .75rem; padding: .32rem .56rem; border-color: var(--line); }\n.favorite[aria-pressed=\"true\"] { color: var(--favorite-ink); border-color: var(--favorite-border); background: var(--favorite-fill); }\n.chapter-row .favorite { display: grid; place-items: center; justify-self: end; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; }\n.chapter-row .favorite[aria-pressed=\"true\"] { color: var(--accent); }\n.chapter-row .favorite:hover { background: var(--hover); }\n.chapter-row .favorite:active { background: var(--active); }\n.favorite[aria-disabled=\"true\"] { opacity: .55; cursor: wait; }\n.chapter-row .favorite svg { width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; fill: none; }\n.chapter-row .favorite[aria-pressed=\"true\"] svg { fill: currentColor; }\n#export-tools { position: sticky; top: 0; z-index: 1; display: grid; gap: .25rem; padding-block: .75rem; background: var(--paper); border-bottom: 1px solid var(--line); }\n.export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }\n.export-actions > :is(button, a) { display: inline-flex; align-items: center; min-height: 44px; font-size: .875rem; }\n#export-tools button:disabled { cursor: default; }\n#export-status { margin-top: .25rem; font-size: .875rem; overflow-wrap: anywhere; }\n#export-status[data-error] { font-weight: 650; }\n.export-check { display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }\n.export-check input { margin: 0; width: 1.125rem; height: 1.125rem; accent-color: var(--accent); scroll-margin-top: 10rem; }\n.chapter-row label.chapter-link { cursor: pointer; }\n.empty { padding: 4.5rem 0; }\n.empty p, .hint { margin-top: .7rem; color: var(--muted); max-width: 39rem; }\n#notice { margin-bottom: 1.25rem; padding: .7rem 1rem; background: var(--notice-surface, #f2e9cf); color: var(--notice-ink, #574722); border-radius: .3rem; overflow-wrap: anywhere; }\n#notice[data-tone=\"success\"] { background: var(--favorite-fill); color: var(--favorite-ink); font-weight: 650; }\n.notice-detail { display: block; margin-top: .25rem; font-weight: 400; }\n.notice-detail:empty { display: none; }\n.notice-detail a { display: inline-block; }\n.storage-retention { margin-top: 1.75rem; overflow-wrap: anywhere; }\n#request-retention { margin-top: .75rem; min-height: 44px; }\n.back { display: inline-block; margin-bottom: 1.25rem; }\n#storage h1 { margin-bottom: 1rem; }\nform { margin: 1.75rem 0 0; }\nlabel { display: block; font-weight: 650; }\n.field { display: flex; gap: .65rem; margin-top: .5rem; }\ninput { min-width: 0; width: 9rem; padding: .4rem .6rem; border: 1px solid var(--field-border); border-radius: .35rem; background: var(--field); color: var(--ink); }\n.primary { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }\n.primary:is(a, :enabled):is(:hover, :active) { color: var(--on-accent); background: var(--accent-hover); }\n#reader { max-width: 48rem; margin-inline: auto; }\n#chapter-head p { margin-top: .35rem; }\n.reading-chapter #chapter-head h1 { font-size: 1.12rem; }\n.reading-chapter #chapter-head p { color: var(--muted); font-size: .85rem; }\n.reading-chapter #reader-return { margin: 0; }\n#reader-end { display: grid; gap: .6rem; }\n#reader-end:empty { display: none; }\n#reader-tools { height: 0; }\n.reading-chapter .masthead { display: none; }\n.reading-chapter main { width: 100%; padding: 0; }\n.reading-chapter #notice {\n  position: fixed;\n  z-index: 1;\n  inset: auto 0 .75rem;\n  margin: auto;\n  width: max-content;\n  max-width: calc(100% - 2rem);\n  max-height: 35dvh;\n  overflow: auto;\n}\n#pages figcaption {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n#reader[data-mode=\"scroll\"] #pages > * + * { margin-top: .25rem; }\n.page-slot { background: var(--slot); aspect-ratio: 2 / 3; width: 100%; }\n.page-slot img { display: block; width: 100%; height: auto; }\n.gap { padding: 1rem; text-align: center; background: var(--slot); color: var(--muted); }\n.theme-picker, .kg-reader-controls label {\n  display: flex;\n  align-items: center;\n  gap: .5rem;\n  font-size: .85rem;\n  font-weight: 500;\n  color: var(--muted);\n}\n.kg-reader-controls select, .theme-picker select {\n  border: 1px solid var(--field-border);\n  border-radius: .35rem;\n  color: var(--ink);\n  background: var(--field);\n  font: inherit;\n  font-size: .88rem;\n  padding: .3rem .55rem;\n  min-height: 2.1rem;\n}\n.kg-reader-controls select:hover, .theme-picker select:hover { background: var(--hover); }\n.theme-picker { flex: none; gap: .3125rem; font-size: .75rem; }\n.theme-picker select { min-height: 1.875rem; padding: .125rem .25rem; font-size: .75rem; border-color: var(--line); background: transparent; }\n.kg-reader-controls button:disabled { cursor: default; }\n.paged-reader #reader { max-width: none; }\n.paged-reader #pages {\n  display: flex;\n  justify-content: center;\n  width: 100%;\n  height: 100dvh;\n  gap: 2px;\n}\n.paged-reader #pages > * {\n  flex: 1 1 0;\n  min-width: 0;\n  direction: ltr;\n}\n.paged-reader .page-slot {\n  height: 100%;\n  background: transparent;\n}\n.paged-reader .page-slot img {\n  height: 100%;\n  object-fit: contain;\n}\n#pages[dir=\"rtl\"] { --first-spine: left; --second-spine: right; }\n#pages[dir=\"ltr\"] { --first-spine: right; --second-spine: left; }\n#reader[data-mode=\"double\"] figure:first-child:not(:only-child) img { object-position: var(--first-spine) center; }\n#reader[data-mode=\"double\"] figure:nth-child(2) img { object-position: var(--second-spine) center; }\n.paged-reader #pages > .gap { display: grid; place-items: center; }\n:root[data-reader-theme=\"dark\"] #notice { --notice-surface: #423b28; --notice-ink: #f0e2bc; }\n@media (max-width: 38rem) {\n  .topline, main { width: calc(100% - 2.5rem); }\n  main { padding-top: 1.6875rem; }\n  h1 { font-size: 1.95rem; }\n  .chapter-row { grid-template-columns: minmax(0, 1fr) 44px; column-gap: .375rem; padding-block: .8125rem .75rem; }\n  .chapter-row .count { grid-column: 1; margin-top: .125rem; }\n  .chapter-row :is(.favorite, .export-check) { grid-column: 2; grid-row: 1 / 3; }\n}\n@media (max-width: 22rem) {\n  .work-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .375rem .5rem; }\n  .work-head > div { display: contents; }\n  .work-head h2, .work-head > :only-child .source { grid-column: 1 / -1; }\n  .work-head .favorite { grid-column: 2; }\n}\n\n.kg-page-gestures { touch-action: pan-y pinch-zoom; }\n\n.kg-reader-controls input[type=\"checkbox\"] {\n  width: 1rem;\n  height: 1rem;\n  margin: 0;\n  padding: 0;\n  accent-color: var(--accent);\n}\n.kg-page-turns[data-direction=\"rtl\"] { flex-direction: row-reverse; }\n\ndialog.kg-thumb-picker {\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  box-sizing: border-box;\n  width: 94vw;\n  height: 92dvh;\n  max-width: 100%;\n  max-height: 100dvh;\n  padding: 0;\n  overflow: hidden;\n  border: 1px solid var(--line);\n  border-radius: .6rem;\n  background: var(--paper);\n  color: var(--ink);\n  font: inherit;\n  text-align: start;\n}\ndialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }\n.kg-thumb-picker::backdrop { background: rgb(9 14 10 / 68%); }\n.kg-thumb-head, .kg-thumb-footer {\n  display: flex;\n  flex: none;\n  align-items: center;\n  gap: .75rem;\n  padding: .75rem 1rem;\n}\n.kg-thumb-head { flex-wrap: wrap; border-bottom: 1px solid var(--line); }\n.kg-thumb-head strong { font-size: 1.1rem; margin: 0; }\n.kg-thumb-range {\n  color: var(--muted, var(--ink));\n  font-size: .85rem;\n  font-variant-numeric: tabular-nums;\n}\n.kg-thumb-head .kg-thumb-size {\n  display: inline-flex;\n  align-items: center;\n  gap: .4rem;\n  margin-inline-start: auto;\n  color: var(--muted, var(--ink));\n  font-size: .85rem;\n  white-space: nowrap;\n}\n.kg-thumb-size select { min-height: 2.1rem; }\n.kg-thumb-footer { justify-content: space-between; border-top: 1px solid var(--line); }\n.kg-thumb-grid {\n  --tile-min: 6rem;\n  display: grid;\n  flex: 1 1 0;\n  min-height: 0;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--tile-min)), 1fr));\n  grid-auto-rows: max-content;\n  align-content: start;\n  gap: .75rem;\n  padding: 1rem;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  scroll-padding: 1rem;\n}\n.kg-thumb-grid[data-size=\"small\"] { --tile-min: 4rem; }\n.kg-thumb-grid[data-size=\"large\"] { --tile-min: clamp(15rem, 24vw, 26rem); }\n.kg-thumb-grid .kg-thumb-page {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: .22rem;\n  min-width: 0;\n  padding: .25rem;\n  border: 1px solid transparent;\n  border-radius: .35rem;\n  background: transparent;\n  color: var(--ink);\n  font: inherit;\n  font-size: .85rem;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n  white-space: normal;\n  cursor: pointer;\n}\n.kg-thumb-grid .kg-thumb-page:hover { background: var(--hover); }\n.kg-thumb-grid .kg-thumb-page[aria-current=\"page\"] {\n  border-color: var(--accent);\n  color: var(--accent);\n  font-weight: 700;\n}\n.kg-thumb-frame {\n  display: grid;\n  place-items: center;\n  width: 100%;\n  flex: none;\n  aspect-ratio: 3 / 4;\n  overflow: hidden;\n  background: var(--slot, var(--well));\n  color: var(--muted, var(--ink));\n  font-size: .8rem;\n}\n.kg-thumb-frame img {\n  display: block;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  object-fit: contain;\n}\n@media (max-width: 38rem) {\n  dialog.kg-thumb-picker { width: calc(100vw - .5rem); height: calc(100dvh - 1rem); }\n  .kg-thumb-head { gap: .4rem .6rem; padding: .6rem; }\n  .kg-thumb-grid { --tile-min: 4.8rem; gap: .5rem; padding: .65rem; }\n  .kg-thumb-grid[data-size=\"small\"] { --tile-min: 3.3rem; }\n  .kg-thumb-grid[data-size=\"large\"] { --tile-min: 12rem; }\n}\n.kg-reader-controls {\n  --edge-width: 2.5rem;\n  --edge-surface: var(--paper);\n  display: contents;\n}\n.kg-reader-controls[hidden] { display: none; }\n.kg-edge, .kg-edge-panel {\n  display: flex;\n  align-items: center;\n}\n.kg-edge {\n  position: fixed;\n  top: 50%;\n  transform: translateY(-50%);\n  z-index: 8;\n  pointer-events: none;\n}\n.kg-edge-left { left: env(safe-area-inset-left, 0px); }\n.kg-edge-right { right: env(safe-area-inset-right, 0px); flex-direction: row-reverse; }\n.kg-reader-controls .kg-edge-toggle {\n  position: relative;\n  padding: .7rem .35rem;\n  width: var(--edge-width);\n  min-height: 3.8rem;\n  display: grid;\n  place-items: center;\n  border: 1px solid var(--line);\n  background: color-mix(in srgb, var(--edge-surface) 91%, transparent);\n  color: var(--ink);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 600;\n  letter-spacing: .1em;\n  line-height: 1;\n  writing-mode: vertical-rl;\n  text-orientation: upright;\n  pointer-events: auto;\n  cursor: pointer;\n}\n.kg-edge-left .kg-edge-toggle { border-left: 0; border-radius: 0 .45rem .45rem 0; }\n.kg-edge-right .kg-edge-toggle { border-right: 0; border-radius: .45rem 0 0 .45rem; }\n.kg-edge-toggle:lang(en) { text-orientation: mixed; }\n.kg-reader-controls .kg-edge-toggle:is(:hover, [aria-expanded=\"true\"]) {\n  background: var(--hover);\n  color: var(--accent);\n}\n.kg-edge .kg-edge-panel {\n  position: absolute;\n  width: 15rem;\n  max-width: calc(100vw - 2 * var(--edge-width) - 1.25rem);\n  max-height: calc(100dvh - 2rem);\n  flex-direction: column;\n  align-items: stretch;\n  gap: .65rem;\n  margin: 0;\n  padding: 1rem;\n  overflow: auto;\n  overscroll-behavior: contain;\n  border: 1px solid var(--line);\n  border-radius: .6rem;\n  background: var(--edge-surface);\n  color: var(--ink);\n  box-shadow: 0 .3rem 1.2rem rgb(0 0 0 / 18%);\n  font-size: .9rem;\n  line-height: 1.45;\n  pointer-events: auto;\n}\n.kg-edge-panel[hidden] { display: none; }\n.kg-edge-left .kg-edge-panel { left: calc(100% + .35rem); }\n.kg-edge-right .kg-edge-panel { right: calc(100% + .35rem); }\n.kg-edge-panel h2 {\n  margin: 0 0 .2rem;\n  color: var(--ink);\n  font: inherit;\n  font-size: 1.05rem;\n  font-weight: 700;\n}\n.kg-edge-panel > label {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: .6rem;\n  font-size: .875rem;\n}\n.kg-edge-panel > label > select { max-width: 100%; margin-inline-start: auto; }\n.kg-edge-panel > label:has(input) { justify-content: start; }\n.kg-edge-extras {\n  display: grid;\n  gap: .6rem;\n  min-width: 0;\n  padding-top: .75rem;\n  border-top: 1px solid var(--line);\n}\n.kg-edge-extras:not(:has(> :not([hidden]))) { display: none; }\n.kg-page-turns {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .25rem;\n}\n.kg-page-count { font-variant-numeric: tabular-nums; text-align: center; }\n.kg-edge-panel .kg-page-turns button { padding-inline: .45rem; }\n.kg-edge-panel button, .kg-edge-panel select { min-height: 2.15rem; }\n.kg-edge-right .kg-edge-panel > button { min-height: 44px; }\n</style></head>\n<body>\n  <header class=\"masthead\">\n    <div class=\"topline\">\n      <a class=\"brand\" href=\"#shelf\" aria-label=\"KomaGlide 本站書庫首頁\" data-i18n-label=\"siteLibraryHome\">KomaGlide</a>\n      <div class=\"masthead-tools\">\n        <span id=\"offline-state\" role=\"status\" data-i18n=\"preparingLibrary\"></span>\n        <label class=\"theme-picker\" for=\"library-theme\"><span data-i18n=\"appearance\">外觀</span>\n          <select id=\"library-theme\">\n            <option value=\"system\" data-i18n=\"systemTheme\">跟隨系統</option>\n            <option value=\"light\" data-i18n=\"lightTheme\">淺色</option>\n            <option value=\"dark\" data-i18n=\"darkTheme\">深色</option>\n          </select>\n        </label>\n        <label class=\"theme-picker\" for=\"library-language\">\n          <span data-i18n=\"language\">語言</span>\n          <select id=\"library-language\"></select>\n        </label>\n      </div>\n    </div>\n  </header>\n  <main>\n    <p id=\"notice\" role=\"status\" hidden></p>\n    <section id=\"shelf\">\n      <div class=\"title-row\">\n        <h1 data-i18n=\"siteLibrary\">本站書庫</h1>\n        <a class=\"nav-action\" href=\"#storage\" data-i18n=\"storageSettings\">容量設定</a>\n      </div>\n      <div class=\"shelf-tools\">\n        <nav aria-label=\"書庫篩選\" data-i18n-label=\"libraryFilters\">\n          <a href=\"#shelf\" id=\"all-tab\" data-i18n=\"allWorks\">全部作品</a>\n          <a href=\"#favorites\" id=\"star-tab\" data-i18n=\"favorites\">收藏</a>\n          <a href=\"#export\" id=\"export-tab\" data-i18n=\"exportMode\">匯出模式</a>\n        </nav>\n        <span id=\"usage\"></span>\n      </div>\n      <div id=\"export-tools\" hidden>\n        <div class=\"export-actions\">\n          <button id=\"export-select-all\" type=\"button\" data-i18n=\"exportSelectAll\" disabled>全選</button>\n          <button id=\"export-prepare\" class=\"primary\" type=\"button\" data-i18n=\"exportPrepare\" disabled>準備 ZIP</button>\n          <a id=\"export-download\" class=\"nav-action primary\" data-i18n=\"exportDownload\" hidden>下載 ZIP</a>\n        </div>\n        <p id=\"export-selection\" class=\"count\" role=\"status\"></p>\n        <p class=\"count\" data-i18n=\"exportSavedOnly\">ZIP 包含已儲存的漫畫頁。</p>\n        <p id=\"export-status\" role=\"status\" hidden></p>\n      </div>\n      <div id=\"books\"></div>\n    </section>\n    <section id=\"storage\" hidden>\n      <a class=\"back\" href=\"#shelf\" data-i18n=\"backToLibrary\">返回書庫</a>\n      <h1 data-i18n=\"storageSettings\">容量設定</h1>\n      <p id=\"storage-summary\"></p>\n      <form id=\"limit-form\">\n        <label for=\"limit\" data-i18n=\"storageLimit\">書庫容量上限（MiB）</label>\n        <div class=\"field\"><input type=\"number\" id=\"limit\" required min=\"1\" step=\"1\"><button class=\"primary\" type=\"submit\" data-i18n=\"saveLimit\">儲存上限</button></div>\n      </form>\n      <p class=\"hint\" data-i18n=\"limitHint\">收藏和一般快取共用容量。調低上限時，書庫會優先移除最久沒讀且未收藏的章節。</p>\n      <section class=\"storage-retention\" aria-labelledby=\"retention-title\">\n        <h2 id=\"retention-title\" data-i18n=\"storageProtection\">瀏覽器儲存保護</h2>\n        <p class=\"hint\" id=\"retention\" role=\"status\"></p>\n        <p class=\"hint\" data-i18n=\"storageProtectionHint\">空間不足時，瀏覽器可能清除未受保護的網站資料。</p>\n        <button id=\"request-retention\" type=\"button\" data-i18n=\"requestPersistence\">申請持久儲存</button>\n        <p class=\"hint\" id=\"retention-result\" role=\"status\"></p>\n      </section>\n    </section>\n    <section id=\"reader\" hidden>\n      <a id=\"reader-return\" class=\"back\" href=\"#shelf\" data-i18n=\"backToLibrary\">返回書庫</a>\n      <div id=\"chapter-head\"></div>\n      <div id=\"reader-tools\"></div>\n      <div id=\"pages\"></div>\n      <nav id=\"reader-end\" aria-label=\"話數導覽\" data-i18n-label=\"chapterNavigation\"></nav>\n    </section>\n    <noscript>請啟用 JavaScript 以開啟本機書庫。</noscript>\n  </main>\n</body>\n</html>\n", 'text/html');
+    const shell = new DOMParser().parseFromString("<!doctype html>\n<html lang=\"zh-Hant\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n  <meta name=\"theme-color\" content=\"#f7f6f2\">\n  <meta name=\"referrer\" content=\"no-referrer\">\n  <link rel=\"icon\" href=\"data:,\">\n  <title>本站書庫 · KomaGlide</title>\n<style>:root {\n  color-scheme: light;\n  font-family: \"DM Sans\", \"PingFang TC\", \"Microsoft JhengHei\", sans-serif;\n  line-height: 1.6;\n  color: var(--ink);\n  background: var(--paper);\n  --ink: #222520;\n  --muted: #586158;\n  --line: #d4d7cd;\n  --accent: #305c46;\n  --paper: #f7f6f2;\n  --panel: #e9ede2;\n  --slot: #edeee7;\n  --field: #fff;\n  --field-border: #9ca79b;\n  --hover: #e3e9df;\n  --active: #d3ded0;\n  --favorite-ink: #23492d;\n  --favorite-fill: #e3ecd7;\n  --favorite-border: #72866a;\n  --on-accent: #fff;\n  --accent-hover: #244432;\n  --remove-ink: #884337;\n  --remove-fill: #f3e4df;\n}\n:root[data-reader-theme=\"dark\"] {\n  color-scheme: dark;\n  --ink: #e8ebe5;\n  --muted: #b2baaf;\n  --line: #434c43;\n  --accent: #b3dbbc;\n  --paper: #161a17;\n  --panel: #202721;\n  --slot: #202520;\n  --field: #29302a;\n  --field-border: #798779;\n  --hover: #344238;\n  --active: #415146;\n  --favorite-ink: #c3dfbe;\n  --favorite-fill: #2d3d30;\n  --favorite-border: #798e78;\n  --on-accent: #192d20;\n  --accent-hover: #c5e5cd;\n  --remove-ink: #efb5a6;\n  --remove-fill: #422c28;\n}\n:root[data-reader-theme=\"dark\"] :focus-visible {\n  outline-color: #a4c790;\n}\n:root[data-reader-theme=\"dark\"] ::selection {\n  background: #416049;\n  color: #f2f5f0;\n}\n* { box-sizing: border-box; }\nbody { margin: 0; }\n[hidden] { display: none !important; }\nbutton, input { font: inherit; }\na { color: inherit; text-underline-offset: .24em; }\na:hover { color: var(--accent); }\nbutton { cursor: pointer; }\nbutton:disabled { opacity: .55; cursor: wait; }\n:focus-visible { outline: 3px solid #6a8552; outline-offset: 3px; }\n::selection { background: #d6e5c4; }\n.masthead { border-bottom: 1px solid var(--line); }\n.topline, main { width: min(100% - 3rem, 64rem); margin-inline: auto; }\n.topline { min-height: 3.35rem; display: flex; align-items: center; justify-content: space-between; gap: .5rem; }\n.masthead-tools { display: flex; min-width: 0; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .25rem .75rem; padding-block: .5rem; }\n.brand { font-family: \"DM Sans\", sans-serif; font-size: 1.2rem; font-weight: 750; letter-spacing: -.035em; text-decoration: none; }\n#offline-state, .source, .count, #usage, .hint, figcaption, .back { color: var(--muted); font-size: .88rem; }\n#offline-state { font-size: .75rem; overflow-wrap: anywhere; }\nmain { padding-block: 3rem 5rem; }\nh1, h2, p, figure { margin: 0; }\nh1, h2 { overflow-wrap: anywhere; line-height: 1.35; }\nh1 { font-size: 2.5rem; letter-spacing: -.025em; }\nh2 { font-size: 1.26rem; }\n.title-row, .work-head, .shelf-tools { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }\n.title-row { margin-bottom: 1.1rem; }\n.title-row h1 { min-width: 0; font-size: clamp(1.8125rem, 3vw, 2.25rem); letter-spacing: .015em; }\n.nav-action, button { border: 1px solid var(--field-border); border-radius: .35rem; background: transparent; padding: .38rem .75rem; color: var(--ink); text-decoration: none; white-space: nowrap; }\n.nav-action { color: var(--muted); font-size: .8125rem; padding: .32rem .56rem; border-color: var(--line); }\n.nav-action:hover, button:enabled:hover { background: var(--hover); }\n.nav-action:active, button:enabled:active { background: var(--active); }\n.shelf-tools { border-bottom: 1px solid var(--line); flex-wrap: wrap; gap: .25rem 1rem; }\n.shelf-tools nav { display: flex; flex-wrap: wrap; column-gap: 1.3rem; }\n.shelf-tools a { display: flex; align-items: center; min-height: 44px; padding-bottom: .375rem; font-size: .875rem; color: var(--muted); text-decoration: none; }\n.shelf-tools a[aria-current] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); font-weight: 700; }\n#usage, .count, figcaption { font-variant-numeric: tabular-nums; }\n#usage, .work .source, .chapter-row .count { font-size: .75rem; }\n.work { padding-top: clamp(1.5rem, 3vw, 2rem); }\n.work-head { margin-bottom: .875rem; }\n.work-head > div { min-width: 0; }\n.work-head h2 {\n  font: 700 clamp(1.9375rem, 3vw, 2.375rem)/1.35 \"Songti TC\", \"Noto Serif TC\", \"PMingLiU\", serif;\n  letter-spacing: .025em;\n}\n.source { overflow-wrap: anywhere; }\n.chapter-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto 44px;\n  align-items: center;\n  column-gap: 1rem;\n  border-top: 1px solid var(--line);\n  padding-block: .75rem;\n}\n.chapter-row:last-child { border-bottom: 1px solid var(--line); }\n.chapter-link { font-weight: 570; overflow-wrap: anywhere; }\n.chapter-row .chapter-link { display: block; min-width: 0; font-size: 1.125rem; line-height: 1.48; font-weight: 650; letter-spacing: .015em; text-decoration: none; }\n.chapter-row .chapter-link:is(:hover, :focus-visible) { color: var(--accent); text-decoration: underline; }\n.chapter-heading { display: flex; align-items: baseline; gap: .625rem; }\n.chapter-heading > span { min-width: 0; }\n.chapter-ordinal { flex: none; max-width: 42%; font-size: .8125rem; font-weight: 500; letter-spacing: normal; color: var(--muted); }\n.chapter-separator { font-size: 0; }\n.chapter-subtitle { display: block; color: var(--muted); font-size: .88rem; font-weight: normal; overflow-wrap: anywhere; }\n.favorite { color: var(--muted); font-size: .75rem; padding: .32rem .56rem; border-color: var(--line); }\n.favorite[aria-pressed=\"true\"] { color: var(--favorite-ink); border-color: var(--favorite-border); background: var(--favorite-fill); }\n.chapter-row .favorite { display: grid; place-items: center; justify-self: end; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; }\n.chapter-row .favorite[aria-pressed=\"true\"] { color: var(--accent); }\n.chapter-row .favorite:hover { background: var(--hover); }\n.chapter-row .favorite:active { background: var(--active); }\n.favorite[aria-disabled=\"true\"] { opacity: .55; cursor: wait; }\n.chapter-row .favorite svg { width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; fill: none; }\n.chapter-row .favorite[aria-pressed=\"true\"] svg { fill: currentColor; }\n#export-tools { position: sticky; top: 0; z-index: 1; display: grid; gap: .25rem; padding-block: .75rem; background: var(--paper); border-bottom: 1px solid var(--line); }\n.export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }\n.export-actions > :is(button, a) { display: inline-flex; align-items: center; min-height: 44px; font-size: .875rem; }\n#export-tools button:disabled { cursor: default; }\n#export-status { margin-top: .25rem; font-size: .875rem; overflow-wrap: anywhere; }\n#export-status[data-error] { font-weight: 650; }\n.export-check { display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }\n.export-check input { margin: 0; width: 1.125rem; height: 1.125rem; accent-color: var(--accent); scroll-margin-top: 10rem; }\n.chapter-row label.chapter-link { cursor: pointer; }\n#manage-tools {\n  position: sticky;\n  top: 0;\n  z-index: 1;\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: .5rem;\n  padding-block: .625rem;\n  border-bottom: 1px solid var(--line);\n  background: var(--paper);\n}\n.manage-selection, .dialog-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .625rem; }\n#manage-tools button, .dialog-actions button { min-height: 44px; font-size: .875rem; }\n#manage-tools button:disabled { cursor: default; }\n.remove-action:enabled { color: var(--remove-ink); border-color: currentColor; }\n.remove-action:enabled:hover { background: var(--remove-fill); }\n.managing .work-head, .managing .chapter-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; column-gap: .625rem; }\n.managing .work-head > div { grid-column: 2; display: block; }\n.managing .chapter-row { grid-template-columns: 44px minmax(0, 1fr) auto auto; }\n.work-check, .manage-check { display: grid; place-items: center; width: 44px; min-height: 44px; cursor: pointer; }\n:is(.work-check, .manage-check) input { width: 1.125rem; height: 1.125rem; margin: 0; accent-color: var(--accent); scroll-margin-top: 6rem; }\n.rename-item { min-height: 44px; color: var(--accent); border-color: transparent; font-size: .8125rem; }\n.managing .chapter-row:has(input:checked) { background: var(--panel); }\n#manage-dialog {\n  width: min(26rem, calc(100% - 2rem));\n  max-height: calc(100dvh - 2rem);\n  padding: 1.5rem;\n  border: 1px solid var(--field-border);\n  border-radius: .5rem;\n  background: var(--paper);\n  color: var(--ink);\n}\n#manage-dialog::backdrop { background: rgb(15 22 17 / 55%); }\n#manage-form { margin: 0; }\n#manage-title-field, #manage-removal { margin-block: 1.25rem; }\n#manage-title-field label { margin-bottom: .375rem; font-size: .875rem; }\n#manage-title { width: 100%; min-height: 44px; }\n#manage-removal p { color: var(--muted); font-size: .9375rem; }\n#manage-items { max-height: 30dvh; overflow: auto; margin: .75rem 0 0; padding-inline-start: 1.35rem; overflow-wrap: anywhere; }\n#manage-error { margin-block: .75rem; color: var(--remove-ink); }\n.dialog-actions { justify-content: flex-end; }\n.confirm-remove { color: var(--paper); background: var(--remove-ink); border-color: var(--remove-ink); }\n.confirm-remove:enabled:is(:hover, :active) { background: var(--remove-fill); color: var(--remove-ink); }\n.empty { padding: 4.5rem 0; }\n.empty p, .hint { margin-top: .7rem; color: var(--muted); max-width: 39rem; }\n#notice { margin-bottom: 1.25rem; padding: .7rem 1rem; background: var(--notice-surface, #f2e9cf); color: var(--notice-ink, #574722); border-radius: .3rem; overflow-wrap: anywhere; }\n#notice[data-tone=\"success\"] { background: var(--favorite-fill); color: var(--favorite-ink); font-weight: 650; }\n.notice-detail { display: block; margin-top: .25rem; font-weight: 400; }\n.notice-detail:empty { display: none; }\n.notice-detail a { display: inline-block; }\n.storage-retention { margin-top: 1.75rem; overflow-wrap: anywhere; }\n#request-retention { margin-top: .75rem; min-height: 44px; }\n.back { display: inline-block; margin-bottom: 1.25rem; }\n#storage h1 { margin-bottom: 1rem; }\nform { margin: 1.75rem 0 0; }\nlabel { display: block; font-weight: 650; }\n.field { display: flex; gap: .65rem; margin-top: .5rem; }\ninput { min-width: 0; width: 9rem; padding: .4rem .6rem; border: 1px solid var(--field-border); border-radius: .35rem; background: var(--field); color: var(--ink); }\n.primary { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }\n.primary:is(a, :enabled):is(:hover, :active) { color: var(--on-accent); background: var(--accent-hover); }\n#reader { max-width: 48rem; margin-inline: auto; }\n#chapter-head p { margin-top: .35rem; }\n.reading-chapter #chapter-head h1 { font-size: 1.12rem; }\n.reading-chapter #chapter-head p { color: var(--muted); font-size: .85rem; }\n.reading-chapter #reader-return { margin: 0; }\n#reader-end { display: grid; gap: .6rem; }\n#reader-end:empty { display: none; }\n#reader-tools { height: 0; }\n.reading-chapter .masthead { display: none; }\n.reading-chapter main { width: 100%; padding: 0; }\n.reading-chapter #notice {\n  position: fixed;\n  z-index: 1;\n  inset: auto 0 .75rem;\n  margin: auto;\n  width: max-content;\n  max-width: calc(100% - 2rem);\n  max-height: 35dvh;\n  overflow: auto;\n}\n#pages figcaption {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n#reader[data-mode=\"scroll\"] #pages > * + * { margin-top: .25rem; }\n.page-slot { background: var(--slot); aspect-ratio: 2 / 3; width: 100%; }\n.page-slot img { display: block; width: 100%; height: auto; }\n.gap { padding: 1rem; text-align: center; background: var(--slot); color: var(--muted); }\n.theme-picker, .kg-reader-controls label {\n  display: flex;\n  align-items: center;\n  gap: .5rem;\n  font-size: .85rem;\n  font-weight: 500;\n  color: var(--muted);\n}\n.kg-reader-controls select, .theme-picker select {\n  border: 1px solid var(--field-border);\n  border-radius: .35rem;\n  color: var(--ink);\n  background: var(--field);\n  font: inherit;\n  font-size: .88rem;\n  padding: .3rem .55rem;\n  min-height: 2.1rem;\n}\n.kg-reader-controls select:hover, .theme-picker select:hover { background: var(--hover); }\n.theme-picker { flex: none; gap: .3125rem; font-size: .75rem; }\n.theme-picker select { min-height: 1.875rem; padding: .125rem .25rem; font-size: .75rem; border-color: var(--line); background: transparent; }\n.kg-reader-controls button:disabled { cursor: default; }\n.paged-reader #reader { max-width: none; }\n.paged-reader #pages {\n  display: flex;\n  justify-content: center;\n  width: 100%;\n  height: 100dvh;\n  gap: 2px;\n}\n.paged-reader #pages > * {\n  flex: 1 1 0;\n  min-width: 0;\n  direction: ltr;\n}\n.paged-reader .page-slot {\n  height: 100%;\n  background: transparent;\n}\n.paged-reader .page-slot img {\n  height: 100%;\n  object-fit: contain;\n}\n#pages[dir=\"rtl\"] { --first-spine: left; --second-spine: right; }\n#pages[dir=\"ltr\"] { --first-spine: right; --second-spine: left; }\n#reader[data-mode=\"double\"] figure:first-child:not(:only-child) img { object-position: var(--first-spine) center; }\n#reader[data-mode=\"double\"] figure:nth-child(2) img { object-position: var(--second-spine) center; }\n.paged-reader #pages > .gap { display: grid; place-items: center; }\n:root[data-reader-theme=\"dark\"] #notice { --notice-surface: #423b28; --notice-ink: #f0e2bc; }\n@media (max-width: 38rem) {\n  .topline, main { width: calc(100% - 2.5rem); }\n  main { padding-top: 1.6875rem; }\n  h1 { font-size: 1.95rem; }\n  .chapter-row { grid-template-columns: minmax(0, 1fr) 44px; column-gap: .375rem; padding-block: .8125rem .75rem; }\n  .chapter-row .count { grid-column: 1; margin-top: .125rem; }\n  .chapter-row :is(.favorite, .export-check) { grid-column: 2; grid-row: 1 / 3; }\n  .managing .chapter-row { grid-template-columns: 44px minmax(0, 1fr) auto; gap: 0 .25rem; }\n  .managing .work-head { column-gap: .25rem; }\n  .manage-check { grid-column: 1; grid-row: 1 / 3; }\n  .managing .chapter-row .count { grid-column: 2; }\n  .chapter-row .rename-item { grid-column: 3; grid-row: 1 / 3; }\n  .rename-item { padding-inline: .375rem; }\n}\n@media (max-width: 22rem) {\n  .work-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .375rem .5rem; }\n  .work-head > div { display: contents; }\n  .work-head h2, .work-head > :only-child .source { grid-column: 1 / -1; }\n  .work-head .favorite { grid-column: 2; }\n}\n\n.kg-page-gestures { touch-action: pan-y pinch-zoom; }\n\n.kg-reader-controls input[type=\"checkbox\"] {\n  width: 1rem;\n  height: 1rem;\n  margin: 0;\n  padding: 0;\n  accent-color: var(--accent);\n}\n.kg-page-turns[data-direction=\"rtl\"] { flex-direction: row-reverse; }\n\ndialog.kg-thumb-picker {\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  box-sizing: border-box;\n  width: 94vw;\n  height: 92dvh;\n  max-width: 100%;\n  max-height: 100dvh;\n  padding: 0;\n  overflow: hidden;\n  border: 1px solid var(--line);\n  border-radius: .6rem;\n  background: var(--paper);\n  color: var(--ink);\n  font: inherit;\n  text-align: start;\n}\ndialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }\n.kg-thumb-picker::backdrop { background: rgb(9 14 10 / 68%); }\n.kg-thumb-head, .kg-thumb-footer {\n  display: flex;\n  flex: none;\n  align-items: center;\n  gap: .75rem;\n  padding: .75rem 1rem;\n}\n.kg-thumb-head { flex-wrap: wrap; border-bottom: 1px solid var(--line); }\n.kg-thumb-head strong { font-size: 1.1rem; margin: 0; }\n.kg-thumb-range {\n  color: var(--muted, var(--ink));\n  font-size: .85rem;\n  font-variant-numeric: tabular-nums;\n}\n.kg-thumb-head .kg-thumb-size {\n  display: inline-flex;\n  align-items: center;\n  gap: .4rem;\n  margin-inline-start: auto;\n  color: var(--muted, var(--ink));\n  font-size: .85rem;\n  white-space: nowrap;\n}\n.kg-thumb-size select { min-height: 2.1rem; }\n.kg-thumb-footer { justify-content: space-between; border-top: 1px solid var(--line); }\n.kg-thumb-grid {\n  --tile-min: 6rem;\n  display: grid;\n  flex: 1 1 0;\n  min-height: 0;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--tile-min)), 1fr));\n  grid-auto-rows: max-content;\n  align-content: start;\n  gap: .75rem;\n  padding: 1rem;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  scroll-padding: 1rem;\n}\n.kg-thumb-grid[data-size=\"small\"] { --tile-min: 4rem; }\n.kg-thumb-grid[data-size=\"large\"] { --tile-min: clamp(15rem, 24vw, 26rem); }\n.kg-thumb-grid .kg-thumb-page {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: .22rem;\n  min-width: 0;\n  padding: .25rem;\n  border: 1px solid transparent;\n  border-radius: .35rem;\n  background: transparent;\n  color: var(--ink);\n  font: inherit;\n  font-size: .85rem;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n  white-space: normal;\n  cursor: pointer;\n}\n.kg-thumb-grid .kg-thumb-page:hover { background: var(--hover); }\n.kg-thumb-grid .kg-thumb-page[aria-current=\"page\"] {\n  border-color: var(--accent);\n  color: var(--accent);\n  font-weight: 700;\n}\n.kg-thumb-frame {\n  display: grid;\n  place-items: center;\n  width: 100%;\n  flex: none;\n  aspect-ratio: 3 / 4;\n  overflow: hidden;\n  background: var(--slot, var(--well));\n  color: var(--muted, var(--ink));\n  font-size: .8rem;\n}\n.kg-thumb-frame img {\n  display: block;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  object-fit: contain;\n}\n@media (max-width: 38rem) {\n  dialog.kg-thumb-picker { width: calc(100vw - .5rem); height: calc(100dvh - 1rem); }\n  .kg-thumb-head { gap: .4rem .6rem; padding: .6rem; }\n  .kg-thumb-grid { --tile-min: 4.8rem; gap: .5rem; padding: .65rem; }\n  .kg-thumb-grid[data-size=\"small\"] { --tile-min: 3.3rem; }\n  .kg-thumb-grid[data-size=\"large\"] { --tile-min: 12rem; }\n}\n.kg-reader-controls {\n  --edge-width: 2.5rem;\n  --edge-surface: var(--paper);\n  display: contents;\n}\n.kg-reader-controls[hidden] { display: none; }\n.kg-edge, .kg-edge-panel {\n  display: flex;\n  align-items: center;\n}\n.kg-edge {\n  position: fixed;\n  top: 50%;\n  transform: translateY(-50%);\n  z-index: 8;\n  pointer-events: none;\n}\n.kg-edge-left { left: env(safe-area-inset-left, 0px); }\n.kg-edge-right { right: env(safe-area-inset-right, 0px); flex-direction: row-reverse; }\n.kg-reader-controls .kg-edge-toggle {\n  position: relative;\n  padding: .7rem .35rem;\n  width: var(--edge-width);\n  min-height: 3.8rem;\n  display: grid;\n  place-items: center;\n  border: 1px solid var(--line);\n  background: color-mix(in srgb, var(--edge-surface) 91%, transparent);\n  color: var(--ink);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 600;\n  letter-spacing: .1em;\n  line-height: 1;\n  writing-mode: vertical-rl;\n  text-orientation: upright;\n  pointer-events: auto;\n  cursor: pointer;\n}\n.kg-edge-left .kg-edge-toggle { border-left: 0; border-radius: 0 .45rem .45rem 0; }\n.kg-edge-right .kg-edge-toggle { border-right: 0; border-radius: .45rem 0 0 .45rem; }\n.kg-edge-toggle:lang(en) { text-orientation: mixed; }\n.kg-reader-controls .kg-edge-toggle:is(:hover, [aria-expanded=\"true\"]) {\n  background: var(--hover);\n  color: var(--accent);\n}\n.kg-edge .kg-edge-panel {\n  position: absolute;\n  width: 15rem;\n  max-width: calc(100vw - 2 * var(--edge-width) - 1.25rem);\n  max-height: calc(100dvh - 2rem);\n  flex-direction: column;\n  align-items: stretch;\n  gap: .65rem;\n  margin: 0;\n  padding: 1rem;\n  overflow: auto;\n  overscroll-behavior: contain;\n  border: 1px solid var(--line);\n  border-radius: .6rem;\n  background: var(--edge-surface);\n  color: var(--ink);\n  box-shadow: 0 .3rem 1.2rem rgb(0 0 0 / 18%);\n  font-size: .9rem;\n  line-height: 1.45;\n  pointer-events: auto;\n}\n.kg-edge-panel[hidden] { display: none; }\n.kg-edge-left .kg-edge-panel { left: calc(100% + .35rem); }\n.kg-edge-right .kg-edge-panel { right: calc(100% + .35rem); }\n.kg-edge-panel h2 {\n  margin: 0 0 .2rem;\n  color: var(--ink);\n  font: inherit;\n  font-size: 1.05rem;\n  font-weight: 700;\n}\n.kg-edge-panel > label {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: .6rem;\n  font-size: .875rem;\n}\n.kg-edge-panel > label > select { max-width: 100%; margin-inline-start: auto; }\n.kg-edge-panel > label:has(input) { justify-content: start; }\n.kg-edge-extras {\n  display: grid;\n  gap: .6rem;\n  min-width: 0;\n  padding-top: .75rem;\n  border-top: 1px solid var(--line);\n}\n.kg-edge-extras:not(:has(> :not([hidden]))) { display: none; }\n.kg-page-turns {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .25rem;\n}\n.kg-page-count { font-variant-numeric: tabular-nums; text-align: center; }\n.kg-edge-panel .kg-page-turns button { padding-inline: .45rem; }\n.kg-edge-panel button, .kg-edge-panel select { min-height: 2.15rem; }\n.kg-edge-right .kg-edge-panel > button { min-height: 44px; }\n</style></head>\n<body>\n  <header class=\"masthead\">\n    <div class=\"topline\">\n      <a class=\"brand\" href=\"#shelf\" aria-label=\"KomaGlide 本站書庫首頁\" data-i18n-label=\"siteLibraryHome\">KomaGlide</a>\n      <div class=\"masthead-tools\">\n        <span id=\"offline-state\" role=\"status\" data-i18n=\"preparingLibrary\"></span>\n        <label class=\"theme-picker\" for=\"library-theme\"><span data-i18n=\"appearance\">外觀</span>\n          <select id=\"library-theme\">\n            <option value=\"system\" data-i18n=\"systemTheme\">跟隨系統</option>\n            <option value=\"light\" data-i18n=\"lightTheme\">淺色</option>\n            <option value=\"dark\" data-i18n=\"darkTheme\">深色</option>\n          </select>\n        </label>\n        <label class=\"theme-picker\" for=\"library-language\">\n          <span data-i18n=\"language\">語言</span>\n          <select id=\"library-language\"></select>\n        </label>\n      </div>\n    </div>\n  </header>\n  <main>\n    <p id=\"notice\" role=\"status\" hidden></p>\n    <section id=\"shelf\">\n      <div class=\"title-row\">\n        <h1 data-i18n=\"siteLibrary\">本站書庫</h1>\n        <a class=\"nav-action\" href=\"#storage\" data-i18n=\"storageSettings\">容量設定</a>\n      </div>\n      <div class=\"shelf-tools\">\n        <nav aria-label=\"書庫篩選\" data-i18n-label=\"libraryFilters\">\n          <a href=\"#shelf\" id=\"all-tab\" data-i18n=\"allWorks\">全部作品</a>\n          <a href=\"#favorites\" id=\"star-tab\" data-i18n=\"favorites\">收藏</a>\n          <a href=\"#export\" id=\"export-tab\" data-i18n=\"exportMode\">匯出模式</a>\n          <a href=\"#manage\" id=\"manage-tab\" data-i18n=\"manageLibrary\">管理</a>\n        </nav>\n        <span id=\"usage\"></span>\n      </div>\n      <div id=\"export-tools\" hidden>\n        <div class=\"export-actions\">\n          <button id=\"export-select-all\" type=\"button\" data-i18n=\"exportSelectAll\" disabled>全選</button>\n          <button id=\"export-prepare\" class=\"primary\" type=\"button\" data-i18n=\"exportPrepare\" disabled>準備 ZIP</button>\n          <a id=\"export-download\" class=\"nav-action primary\" data-i18n=\"exportDownload\" hidden>下載 ZIP</a>\n        </div>\n        <p id=\"export-selection\" class=\"count\" role=\"status\"></p>\n        <p class=\"count\" data-i18n=\"exportSavedOnly\">ZIP 包含已儲存的漫畫頁。</p>\n        <p id=\"export-status\" role=\"status\" hidden></p>\n      </div>\n      <div id=\"manage-tools\" hidden>\n        <div class=\"manage-selection\">\n          <button id=\"manage-select-all\" type=\"button\" data-i18n=\"exportSelectAll\" disabled>全選</button>\n          <span id=\"manage-selection\" class=\"count\" role=\"status\"></span>\n        </div>\n        <button id=\"manage-remove\" class=\"remove-action\" type=\"button\" data-i18n=\"removeSelected\" disabled>移除所選</button>\n      </div>\n      <div id=\"books\"></div>\n    </section>\n    <dialog id=\"manage-dialog\" aria-labelledby=\"manage-heading\">\n      <form id=\"manage-form\">\n        <h2 id=\"manage-heading\"></h2>\n        <div id=\"manage-title-field\">\n          <label for=\"manage-title\" data-i18n=\"itemTitle\">名稱</label>\n          <input id=\"manage-title\" type=\"text\" required>\n        </div>\n        <div id=\"manage-removal\" hidden>\n          <p data-i18n=\"removeHint\">選取章節的離線內容與收藏將從本機移除。這項操作無法復原。</p>\n          <ul id=\"manage-items\"></ul>\n        </div>\n        <p id=\"manage-error\" role=\"alert\" hidden></p>\n        <div class=\"dialog-actions\">\n          <button id=\"manage-cancel\" type=\"button\" data-i18n=\"cancelAction\">取消</button>\n          <button id=\"manage-confirm\" type=\"submit\"></button>\n        </div>\n      </form>\n    </dialog>\n    <section id=\"storage\" hidden>\n      <a class=\"back\" href=\"#shelf\" data-i18n=\"backToLibrary\">返回書庫</a>\n      <h1 data-i18n=\"storageSettings\">容量設定</h1>\n      <p id=\"storage-summary\"></p>\n      <form id=\"limit-form\">\n        <label for=\"limit\" data-i18n=\"storageLimit\">書庫容量上限（MiB）</label>\n        <div class=\"field\"><input type=\"number\" id=\"limit\" required min=\"1\" step=\"1\"><button class=\"primary\" type=\"submit\" data-i18n=\"saveLimit\">儲存上限</button></div>\n      </form>\n      <p class=\"hint\" data-i18n=\"limitHint\">收藏和一般快取共用容量。調低上限時，書庫會優先移除最久沒讀且未收藏的章節。</p>\n      <section class=\"storage-retention\" aria-labelledby=\"retention-title\">\n        <h2 id=\"retention-title\" data-i18n=\"storageProtection\">瀏覽器儲存保護</h2>\n        <p class=\"hint\" id=\"retention\" role=\"status\"></p>\n        <p class=\"hint\" data-i18n=\"storageProtectionHint\">空間不足時，瀏覽器可能清除未受保護的網站資料。</p>\n        <button id=\"request-retention\" type=\"button\" data-i18n=\"requestPersistence\">申請持久儲存</button>\n        <p class=\"hint\" id=\"retention-result\" role=\"status\"></p>\n      </section>\n    </section>\n    <section id=\"reader\" hidden>\n      <a id=\"reader-return\" class=\"back\" href=\"#shelf\" data-i18n=\"backToLibrary\">返回書庫</a>\n      <div id=\"chapter-head\"></div>\n      <div id=\"reader-tools\"></div>\n      <div id=\"pages\"></div>\n      <nav id=\"reader-end\" aria-label=\"話數導覽\" data-i18n-label=\"chapterNavigation\"></nav>\n    </section>\n    <noscript>請啟用 JavaScript 以開啟本機書庫。</noscript>\n  </main>\n</body>\n</html>\n", 'text/html');
     if (document.documentElement?.hasAttribute('data-komaglide-shelf')) return;
     if (!document.doctype) {
       document.insertBefore(document.implementation.createDocumentType('html', '', ''), document.firstChild);
@@ -3027,7 +3308,7 @@ async function readCzbooksPage(url, signal) {
   return new DOMParser().parseFromString(await response.text(), 'text/html');
 }
 
-function czbooksParagraphs(doc) {
+function czbooksParagraphs(doc, chapterTitle) {
   const body = doc.querySelector('.chapter-detail .content');
   if (!body) throw new Error('找不到小說正文');
   const clean = body.cloneNode(true);
@@ -3035,8 +3316,6 @@ function czbooksParagraphs(doc) {
   for (const br of clean.querySelectorAll('br')) br.replaceWith('\n');
   for (const block of clean.querySelectorAll('p,div')) block.after('\n');
   const paragraphs = clean.textContent.split(/\n+/).map(line => line.trim()).filter(Boolean);
-  const chapterTitle = doc.querySelector('.chapter-detail h1.name')?.textContent.trim()
-    .replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '');
   if (chapterTitle && paragraphs[0] === chapterTitle) paragraphs.shift();
   if (/^[（(]本章完[）)]$/.test(paragraphs.at(-1))) paragraphs.pop();
   if (!paragraphs.length) throw new Error('小說正文是空的');
@@ -3071,12 +3350,17 @@ function czbooksLoader(workId, workTitle, chapterId, root, saveCatalog) {
       if (cached) return cached;
     }
     if (!navigator.onLine && chapter.id !== chapterId) throw new Error('離線時無法下載本章。');
-    const paragraphs = czbooksParagraphs(chapter.id === chapterId ? root : await readCzbooksPage(chapter.url, abortSignal));
+    const doc = chapter.id === chapterId ? root : await readCzbooksPage(chapter.url, abortSignal);
+    const heading = doc.querySelector('.chapter-detail h1.name')?.textContent.trim() || '';
+    const headingTitle = heading.replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '');
+    const paragraphs = czbooksParagraphs(doc, headingTitle);
     abortSignal.throwIfAborted();
     try {
       const evicted = await putNovelChapter({
-        site: CZBOOKS_SITE, workId, chapterId: chapter.id, workTitle,
-        chapterTitle: chapter.title, order: chapter.order
+        site: CZBOOKS_SITE, workId, chapterId: chapter.id,
+        workTitle: workTitle || /^《([^》]+)》/.exec(heading)?.[1] || workId,
+        chapterTitle: chapter.catalogTitle || (workTitle ? chapter.title : headingTitle || chapter.id),
+        order: chapter.order
       }, paragraphs);
       getShelfEvents().announce({kind: 'novel-saved', evicted});
     } catch (error) {
@@ -3202,6 +3486,11 @@ function showNovelReader(source, request, onClose) {
 
 function openShelfNovel(chapter, related, close) {
   const [site, workId, initialChapter] = chapter.key;
+  const editedTitles = new Map(related.filter(item => item.chapterTitleEdited)
+    .map(item => [item.key[2], item.chapterTitle]));
+  const catalogTitles = entries => entries.map(item => ({
+    ...item, catalogTitle: item.title, title: editedTitles.get(item.id) || item.title
+  }));
   return showNovelReader({
     chapters: related.map(item => ({id: item.key[2], title: item.chapterTitle, order: item.order,
       url: new URL('/n/' + encodeURIComponent(workId) + '/' + encodeURIComponent(item.key[2]), location.origin).href})),
@@ -3211,15 +3500,16 @@ function openShelfNovel(chapter, related, close) {
     storageKey: czbooksNovelStorageKey(workId),
     closeLabel: t('backToLibrary'),
     cacheFailure: t('novelCacheFailed'),
-    loadChapter: czbooksLoader(workId, chapter.workTitle),
+    // Cache publisher metadata when an open reader fetches a removed chapter again.
+    loadChapter: czbooksLoader(workId),
     partialCatalog: true,
     async refreshCatalog(signal, update) {
       const saved = await readNovelCatalog(workId).catch(() => null);
       if (signal.aborted) return;
-      if (saved?.length) update(saved);
+      if (saved?.length) update(catalogTitles(saved));
       const bookUrl = new URL('/n/' + encodeURIComponent(workId), location.origin);
       await refreshCzbooksCatalog(bookUrl, workId, signal, async fresh => {
-        update(fresh);
+        update(catalogTitles(fresh));
         await saveNovelCatalog(workId, fresh);
       });
     },
@@ -5108,8 +5398,11 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
       overlay.append(...settingsExtras, chapterActions);
       trackFloatingViewport(bufferProgress, controller.signal);
       getShelfEvents().changes.addEventListener('change', ({detail}) => {
-        if (detail.kind === 'limit' || (detail.kind === 'saved' && detail.workId === group.chapter.workId &&
-            detail.chapterId === group.chapter.chapterId)) scheduleBufferProgress();
+        const {workId, chapterId} = group.chapter;
+        if (detail.kind === 'limit' || (detail.kind === 'saved' && detail.workId === workId && detail.chapterId === chapterId) ||
+            detail.evicted?.some(([site, work, id]) => site === location.origin && work === (workId || '') && id === chapterId)) {
+          scheduleBufferProgress();
+        }
       }, {signal:controller.signal});
       controls = mountReaderControls(overlay, {
         mode, theme, direction, tapToTurn, thumbnailSize, keyTarget:overlay, themeTarget:overlay, tapTarget:pane, onMode:changeMode,
@@ -5468,8 +5761,12 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
           failures.delete(key);
         } catch (err) {
           const attempts = (failures.get(key)?.attempts || 0) + 1;
-          failures.set(key, {page, attempts, error: String(err.message), retryAt: Date.now() + 2500 * attempts});
-          if (attempts < 3) setTimeout(schedule, 2600 * attempts);
+          const failure = {page, attempts, error: String(err.message), retryAt: Date.now() + 2500 * attempts,
+            waitingForSpace: err.name === 'QuotaExceededError' || err.message === t('insufficientStorage')};
+          failures.set(key, failure);
+          if (attempts < 3) setTimeout(() => {
+            if (failures.get(key) === failure && isCurrentChapter(page)) schedule();
+          }, 2600 * attempts);
           console.warn('[KomaGlide]', err.message);
         } finally { pending.delete(key); }
       }
@@ -5520,9 +5817,22 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
       if (!controls) {
         controls = sourceReader();
         getShelfEvents().changes.addEventListener('change', ({detail}) => {
-          for (const [site, workId, chapterId] of detail.evicted || []) {
+          if (detail.evicted?.length) {
+            const evicted = new Set(detail.evicted.map(key => JSON.stringify(key)));
+            const includes = page => evicted.has(JSON.stringify([page.site, page.workId || '', page.chapterId]));
             for (const [id, page] of saved) {
-              if (page.site === site && (page.workId || '') === workId && page.chapterId === chapterId) saved.delete(id);
+              if (includes(page)) saved.delete(id);
+            }
+            if (detail.kind === 'removed') {
+              let retry = false;
+              for (const [id, failure] of failures) {
+                if (includes(failure.page)) failures.delete(id);
+                else if (failure.waitingForSpace) {
+                  failures.delete(id);
+                  if (isCurrentChapter(failure.page)) retry = true;
+                }
+              }
+              if (retry) schedule();
             }
           }
           if (detail.kind === 'saved' && detail.index) {

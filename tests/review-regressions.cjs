@@ -73,6 +73,8 @@ async function run() {
       if (pathname === '/long') return route.fulfill({contentType: 'text/html', body: html('長篇',
         '<img src="/tall.png">'.repeat(24))});
       if (pathname === '/large') return route.fulfill({contentType: 'text/html', body: html('大圖', '<img src="/large.png">')});
+      if (pathname === '/remove' || pathname === '/waiting') return route.fulfill({contentType: 'text/html',
+        body: html(pathname === '/remove' ? '移除這章' : '等待空間', '<img src="/full.png">'.repeat(pathname === '/remove' ? 2 : 1))});
       const images = {'/preview.png': preview, '/full.png': full, '/tall.png': tall,
         '/large.png': Buffer.concat([full, Buffer.alloc(1200 * 1024)])};
       return images[pathname] ? route.fulfill({contentType: 'image/png', body: images[pathname]}) : route.abort();
@@ -205,7 +207,37 @@ async function run() {
     const placeHeight = await dialog.locator('figure[data-index="1"]').evaluate(figure => figure.getBoundingClientRect().height);
     assert(Math.abs(firstHeight - placeHeight) < 2, 'Releasing an offscreen image keeps its place in the scroll layout');
     assert(await dialog.locator('figure img').count() < 12);
-    console.log((useWebKit ? 'WebKit' : 'Chromium') + ': migration, lazy images, read-only lookups, ZIP revisions, eviction recovery, shared reading and image release passed');
+    await Promise.all([source.close(), large.close()]);
+    await shelf.evaluate(async encoded => {
+      const store = await import('/modules/store.js');
+      await store.removeShelfChapters((await store.shelf()).chapters.map(chapter => chapter.key));
+      const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+      const blob = new Blob([bytes], {type: 'image/png'});
+      await store.setLimit(blob.size * 2);
+      for (const id of ['/remove', '/keep']) {
+        await store.putPage({site: location.origin, chapterId: id, chapterTitle: id === '/remove' ? '移除這章' : '保留',
+          imageUrl: location.origin + '/full.png', index: 1}, blob);
+        await store.setFavorite([location.origin, '', id], true);
+      }
+    }, pictures[1]);
+    await shelf.goto(origin + '/lazy#komaglide/manage');
+    const [removed, waiting] = await Promise.all(['/remove', '/waiting'].map(async pathname => {
+      const tab = await context.newPage();
+      let attempts = 0;
+      const paused = tab.waitForEvent('console', message =>
+        message.type() === 'warning' && message.text().includes('容量不足') && ++attempts === 3);
+      await tab.goto(origin + pathname);
+      await paused;
+      return tab;
+    }));
+    await shelf.getByRole('checkbox', {name: '移除這章', exact: true}).check();
+    await shelf.locator('#manage-remove').click();
+    await shelf.locator('#manage-confirm').click();
+    await waiting.getByText(/已保存 1 頁/).waitFor();
+    await removed.getByText(/已保存 0 頁/).waitFor();
+    assert.equal(await removed.evaluate(async () =>
+      (await import('/modules/store.js')).savedPageCount([location.origin, '', '/remove'])), 0);
+    console.log((useWebKit ? 'WebKit' : 'Chromium') + ': migration, lazy images, read-only lookups, ZIP revisions, eviction and removal recovery, shared reading and image release passed');
   } finally { await context.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

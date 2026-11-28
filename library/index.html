@@ -44,6 +44,7 @@
           <a href="#shelf" id="all-tab" data-i18n="allWorks">全部作品</a>
           <a href="#favorites" id="star-tab" data-i18n="favorites">收藏</a>
           <a href="#export" id="export-tab" data-i18n="exportMode">匯出模式</a>
+          <a href="#manage" id="manage-tab" data-i18n="manageLibrary">管理</a>
         </nav>
         <span id="usage"></span>
       </div>
@@ -57,8 +58,33 @@
         <p class="count" data-i18n="exportSavedOnly">ZIP 包含已儲存的漫畫頁。</p>
         <p id="export-status" role="status" hidden></p>
       </div>
+      <div id="manage-tools" hidden>
+        <div class="manage-selection">
+          <button id="manage-select-all" type="button" data-i18n="exportSelectAll" disabled>全選</button>
+          <span id="manage-selection" class="count" role="status"></span>
+        </div>
+        <button id="manage-remove" class="remove-action" type="button" data-i18n="removeSelected" disabled>移除所選</button>
+      </div>
       <div id="books"></div>
     </section>
+    <dialog id="manage-dialog" aria-labelledby="manage-heading">
+      <form id="manage-form">
+        <h2 id="manage-heading"></h2>
+        <div id="manage-title-field">
+          <label for="manage-title" data-i18n="itemTitle">名稱</label>
+          <input id="manage-title" type="text" required>
+        </div>
+        <div id="manage-removal" hidden>
+          <p data-i18n="removeHint">選取章節的離線內容與收藏將從本機移除。這項操作無法復原。</p>
+          <ul id="manage-items"></ul>
+        </div>
+        <p id="manage-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button id="manage-cancel" type="button" data-i18n="cancelAction">取消</button>
+          <button id="manage-confirm" type="submit"></button>
+        </div>
+      </form>
+    </dialog>
     <section id="storage" hidden>
       <a class="back" href="#shelf" data-i18n="backToLibrary">返回書庫</a>
       <h1 data-i18n="storageSettings">容量設定</h1>

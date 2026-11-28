@@ -20,6 +20,8 @@
   --favorite-border: #72866a;
   --on-accent: #fff;
   --accent-hover: #244432;
+  --remove-ink: #884337;
+  --remove-fill: #f3e4df;
 }
 :root[data-reader-theme="dark"] {
   color-scheme: dark;
@@ -39,6 +41,8 @@
   --favorite-border: #798e78;
   --on-accent: #192d20;
   --accent-hover: #c5e5cd;
+  --remove-ink: #efb5a6;
+  --remove-fill: #422c28;
 }
 :root[data-reader-theme="dark"] :focus-visible {
   outline-color: #a4c790;
@@ -125,6 +129,51 @@ h2 { font-size: 1.26rem; }
 .export-check { display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }
 .export-check input { margin: 0; width: 1.125rem; height: 1.125rem; accent-color: var(--accent); scroll-margin-top: 10rem; }
 .chapter-row label.chapter-link { cursor: pointer; }
+#manage-tools {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding-block: .625rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+}
+.manage-selection, .dialog-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .625rem; }
+#manage-tools button, .dialog-actions button { min-height: 44px; font-size: .875rem; }
+#manage-tools button:disabled { cursor: default; }
+.remove-action:enabled { color: var(--remove-ink); border-color: currentColor; }
+.remove-action:enabled:hover { background: var(--remove-fill); }
+.managing .work-head, .managing .chapter-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; column-gap: .625rem; }
+.managing .work-head > div { grid-column: 2; display: block; }
+.managing .chapter-row { grid-template-columns: 44px minmax(0, 1fr) auto auto; }
+.work-check, .manage-check { display: grid; place-items: center; width: 44px; min-height: 44px; cursor: pointer; }
+:is(.work-check, .manage-check) input { width: 1.125rem; height: 1.125rem; margin: 0; accent-color: var(--accent); scroll-margin-top: 6rem; }
+.rename-item { min-height: 44px; color: var(--accent); border-color: transparent; font-size: .8125rem; }
+.managing .chapter-row:has(input:checked) { background: var(--panel); }
+#manage-dialog {
+  width: min(26rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 1.5rem;
+  border: 1px solid var(--field-border);
+  border-radius: .5rem;
+  background: var(--paper);
+  color: var(--ink);
+}
+#manage-dialog::backdrop { background: rgb(15 22 17 / 55%); }
+#manage-form { margin: 0; }
+#manage-title-field, #manage-removal { margin-block: 1.25rem; }
+#manage-title-field label { margin-bottom: .375rem; font-size: .875rem; }
+#manage-title { width: 100%; min-height: 44px; }
+#manage-removal p { color: var(--muted); font-size: .9375rem; }
+#manage-items { max-height: 30dvh; overflow: auto; margin: .75rem 0 0; padding-inline-start: 1.35rem; overflow-wrap: anywhere; }
+#manage-error { margin-block: .75rem; color: var(--remove-ink); }
+.dialog-actions { justify-content: flex-end; }
+.confirm-remove { color: var(--paper); background: var(--remove-ink); border-color: var(--remove-ink); }
+.confirm-remove:enabled:is(:hover, :active) { background: var(--remove-fill); color: var(--remove-ink); }
 .empty { padding: 4.5rem 0; }
 .empty p, .hint { margin-top: .7rem; color: var(--muted); max-width: 39rem; }
 #notice { margin-bottom: 1.25rem; padding: .7rem 1rem; background: var(--notice-surface, #f2e9cf); color: var(--notice-ink, #574722); border-radius: .3rem; overflow-wrap: anywhere; }
@@ -230,6 +279,12 @@ input { min-width: 0; width: 9rem; padding: .4rem .6rem; border: 1px solid var(-
   .chapter-row { grid-template-columns: minmax(0, 1fr) 44px; column-gap: .375rem; padding-block: .8125rem .75rem; }
   .chapter-row .count { grid-column: 1; margin-top: .125rem; }
   .chapter-row :is(.favorite, .export-check) { grid-column: 2; grid-row: 1 / 3; }
+  .managing .chapter-row { grid-template-columns: 44px minmax(0, 1fr) auto; gap: 0 .25rem; }
+  .managing .work-head { column-gap: .25rem; }
+  .manage-check { grid-column: 1; grid-row: 1 / 3; }
+  .managing .chapter-row .count { grid-column: 2; }
+  .chapter-row .rename-item { grid-column: 3; grid-row: 1 / 3; }
+  .rename-item { padding-inline: .375rem; }
 }
 @media (max-width: 22rem) {
   .work-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .375rem .5rem; }
