@@ -65,7 +65,8 @@ button:disabled { opacity: .55; cursor: wait; }
 .topline, main { width: min(100% - 3rem, 64rem); margin-inline: auto; }
 .topline { min-height: 3.35rem; display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .masthead-tools { display: flex; min-width: 0; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .25rem .75rem; padding-block: .5rem; }
-.brand { font-family: "DM Sans", sans-serif; font-size: 1.2rem; font-weight: 750; letter-spacing: -.035em; text-decoration: none; }
+.brand { flex: none; display: block; padding-block: .125rem; }
+.brand img { display: block; width: 6rem; height: auto; }
 #offline-state, .source, .count, #usage, .hint, figcaption, .back { color: var(--muted); font-size: .88rem; }
 #offline-state { font-size: .75rem; overflow-wrap: anywhere; }
 main { padding-block: 3rem 5rem; }

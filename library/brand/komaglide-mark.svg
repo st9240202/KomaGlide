@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">KomaGlide</title>
+  <style>@media (prefers-color-scheme: dark) { g { fill: #b3dbbc; } }</style>
+  <g fill="#305c46">
+    <path d="M15 12H39.5Q43 12 42.6 15.5L29.3 112.5Q28.8 116 25.3 116H15Q8 116 8 109V19Q8 12 15 12Z"/>
+    <path d="M45.7 68.7L48.8 46Q49.1 43.8 50.3 41.9L67.9 15Q69.9 12 73.6 12H116.6Q122.1 12 118.8 16.4L97.4 44.8Q95.8 47 93.2 48.1Z"/>
+    <path d="M44.3 78.7L77.9 64.2Q80.9 62.9 83 65.6L115.9 110.5Q119.9 116 113.2 116H64.7Q60.9 116 58.8 112.9L42 87.9Q40.8 86.1 41.1 83.9L41.3 82.4Q41.7 79.8 44.3 78.7Z"/>
+  </g>
+</svg>

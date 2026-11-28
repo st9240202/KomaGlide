@@ -666,6 +666,7 @@ async function run() {
 
     // A reader may explicitly open a foreground shelf. It belongs to the
     // comic origin and should only list the chapters saved on that site.
+    const mark = await fs.readFile(path.join(project, "library/brand/komaglide-mark.svg"), "base64");
     for (const [source, titles, expectedImage] of [
       [first, ["Episode 1: Potion of Flight"], pepperImages[1]],
       [second, ["Fixture XKCD", "Following comic"], xkcdImage],
@@ -677,6 +678,17 @@ async function run() {
       const links = shelf.locator("#books a.chapter-link");
       await links.filter({ hasText: titles[0] }).waitFor({ timeout });
       assert.equal(new URL(shelf.url()).origin, new URL(source.url()).origin);
+      // A cancelled host navigation can leave the tab icon blank even with a valid link in the DOM.
+      const hasTabIcon = await context.serviceWorkers()[0].evaluate(async ({url, icon}) => {
+        const deadline = Date.now() + 5000;
+        do {
+          const tabs = await chrome.tabs.query({});
+          if (tabs.some(tab => tab.url === url && tab.favIconUrl === icon)) return true;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        } while (Date.now() < deadline);
+        return false;
+      }, {url: shelf.url(), icon: "data:image/svg+xml;base64," + mark});
+      assert(hasTabIcon, "the browser tab should display the pure K mark");
       assert.deepEqual((await links.allTextContents()).map(text => text.trim()).sort(), [...titles].sort());
       await links.filter({ hasText: titles[0] }).click();
       await setDrawer(shelf, navigationMenu);

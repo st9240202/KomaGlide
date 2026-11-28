@@ -23,12 +23,17 @@ function inlineModule(source) {
   return source.replace(/^import .* from ['"].*['"];\n/gm, '').replace(/^export /gm, '');
 }
 
-const shelfDocument = shell
+let shelfDocument = shell
   .replace(/^  <(?:link rel="stylesheet"|script type="module").*\n/gm, '')
   .replace('</head>', () => '<style>' + libraryCss + '\n' + navigationCss + '</style></head>')
   .replaceAll('offlineLibrary', 'siteLibrary')
   .replaceAll('離線書庫', '本站書庫')
   .replace('準備本站書庫中', '');
+for (const file of ['komaglide-logo.svg', 'komaglide-mark.svg']) {
+  const svg = await read('library/brand/' + file);
+  const dataUrl = 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
+  shelfDocument = shelfDocument.replace('./brand/' + file, dataUrl);
+}
 // Share the prototype renderer. The second script supplies demo chapters only.
 const novelRenderer = novelTemplate.match(/<script>\s*(function mountNovelReader[\s\S]*?)<\/script>/)?.[1];
 if (!novelRenderer) throw new Error('找不到小說閱讀器');

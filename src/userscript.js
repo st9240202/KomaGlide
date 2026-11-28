@@ -108,6 +108,8 @@
     root.setAttribute('data-komaglide-shelf', '');
     if (document.documentElement) document.documentElement.replaceWith(root);
     else document.appendChild(root);
+    // Notify the browser's tab UI after the imported head is connected.
+    document.head.append(document.head.querySelector('link[rel="icon"]'));
     const novels = document.createElement('button');
     novels.id = 'novel-tab';
     novels.type = 'button';
@@ -1715,10 +1717,12 @@
   if (location.hash.startsWith(SHELF_HASH)) {
     document.komaGlideShelfActive = true;
     if (document.readyState === 'loading') {
-      window.stop();
       document.open();
       document.write('<!doctype html><html data-komaglide-opening><head></head><body></body></html>');
       document.close();
+      // Finish the replacement document before stopping any remaining host load.
+      // Cancelling the navigation first suppresses Chromium's tab icon updates.
+      window.stop();
     }
     // Mount after WebKit/Chromium finish replacing the cancelled navigation document.
     setTimeout(start, 0);
