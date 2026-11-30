@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.46
+// @version      0.7.47
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -17,6 +17,8 @@
 // @grant        GM.setValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_getTab
+// @grant        GM_saveTab
 // @grant        GM_openInTab
 // @grant        GM.openInTab
 // @grant        GM_registerMenuCommand
@@ -30,6 +32,7 @@
 // @connect      hamreus.com
 // @connect      manhuapi.dwdghg.com
 // @connect      nhentai.net
+// @connect      www.novel543.com
 // ==/UserScript==
 
 // 開發用範本。安裝到腳本管理器時請選 dist/komaglide.user.js。
@@ -1934,24 +1937,34 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
   }
 
   async function openNovelShelf() {
-    // Older caches predate the shared novel entry and were stored on czbooks.net.
-    const entry = webUrl(await read(PREFIX + 'novel-shelf-entry')) || new URL('https://czbooks.net/');
-    entry.hash = SHELF_HASH + 'novels';
-    if (entry.origin === location.origin && (!navigator.onLine || location.hash.startsWith(SHELF_HASH))) {
-      showLocalShelf(entry.hash);
+    const localSite = novelSiteFor(location.hostname);
+    const origin = localSite?.readingOrigin || location.origin;
+    if (localSite && origin === location.origin && (!navigator.onLine || location.hash.startsWith(SHELF_HASH))) {
+      showLocalShelf(SHELF_HASH + 'novels');
       return;
     }
+    // Older caches predate the shared novel entry and were stored on czbooks.net.
+    const last = webUrl(await read(PREFIX + 'novel-shelf-entry'));
+    let entry = last || new URL('https://czbooks.net/');
+    if (localSite && last?.origin !== origin) {
+      const saved = webUrl(await read(PREFIX + 'shelf-entry.' + origin));
+      entry = saved?.origin === origin ? saved : new URL(origin === location.origin ? location.href : origin);
+    }
+    entry.hash = SHELF_HASH + 'novels';
     return openShelfTab(entry);
   }
 
   async function openShelf() {
-    if (location.hostname === 'czbooks.net' && !navigator.onLine) {
+    const localSite = novelSiteFor(location.hostname);
+    const origin = localSite?.readingOrigin || location.origin;
+    if (!navigator.onLine && localSite && origin === location.origin) {
       showLocalShelf(SHELF_HASH + 'shelf');
       return;
     }
     const siteEntry = origin => read(PREFIX + 'shelf-entry.' + origin);
-    const current = webUrl(await siteEntry(location.origin));
-    let entry = current?.origin === location.origin ? current : null;
+    const current = webUrl(await siteEntry(origin));
+    let entry = current?.origin === origin ? current : null;
+    if (!entry && origin !== location.origin) entry = new URL(origin);
     if (!entry) {
       const last = webUrl(await read(PREFIX + 'last-shelf-site'));
       const saved = last && webUrl(await siteEntry(last.origin));
@@ -3300,130 +3313,161 @@ siteAdapters.push(function detectGeneric(root, address) {
   }, {once:true});
 }
 
-const CZBOOKS_SITE = '小說狂人';
-const czbooksNovelStorageKey = workId => PREFIX + 'novel.czbooks.' + workId;
+const novelAdapters = [];
 let disposeSourceNovel;
 
-async function readCzbooksPage(url, signal) {
+function novelSiteFor(hostname) {
+  return novelAdapters.find(adapter => adapter.matchesHost(hostname));
+}
+
+function novelStorageKey(adapter, workId) {
+  return PREFIX + 'novel.' + adapter.id + '.' + workId;
+}
+
+async function readNovelPage(url, signal) {
   const response = await fetch(url, {signal, mode: 'same-origin'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
   return new DOMParser().parseFromString(await response.text(), 'text/html');
 }
 
-function czbooksParagraphs(doc, chapterTitle) {
-  const body = doc.querySelector('.chapter-detail .content');
-  if (!body) throw new Error('找不到小說正文');
-  const clean = body.cloneNode(true);
-  clean.querySelectorAll('script,style,iframe,ins,noscript,[hidden],[aria-hidden="true"]').forEach(node => node.remove());
-  for (const br of clean.querySelectorAll('br')) br.replaceWith('\n');
-  for (const block of clean.querySelectorAll('p,div')) block.after('\n');
-  const paragraphs = clean.textContent.split(/\n+/).map(line => line.trim()).filter(Boolean);
-  if (chapterTitle && paragraphs[0] === chapterTitle) paragraphs.shift();
-  if (/^[（(]本章完[）)]$/.test(paragraphs.at(-1))) paragraphs.pop();
-  if (!paragraphs.length) throw new Error('小說正文是空的');
-  return paragraphs;
-}
-
-function czbooksCatalog(catalog, bookUrl, workId, chapterId) {
-  const chapters = new Map();
-  for (const link of catalog.querySelectorAll('#chapter-list a[href]')) {
-    const url = webUrl(link.getAttribute('href'), bookUrl);
-    if (url?.origin !== bookUrl.origin) continue;
-    const parts = url.pathname.split('/');
-    const id = parts[3];
-    const name = link.textContent.trim().replace(/^\d+\.\s*/, '');
-    if (parts.length !== 4 || parts[1] !== 'n' || parts[2] !== workId ||
-        !/^[a-z0-9]+$/i.test(id) || !name || chapters.has(id)) continue;
-    url.hash = '';
-    chapters.set(id, {id, title: name, url: url.href});
-  }
-  if (!chapters.size || (chapterId && !chapters.has(chapterId))) throw new Error('找不到章節目錄');
-  const ordered = [...chapters.values()];
-  ordered.forEach((chapter, index) => { chapter.order = index + 1; });
-  return ordered;
-}
-
-function czbooksLoader(workId, workTitle, chapterId, root, saveCatalog) {
-  return async (chapter, abortSignal) => {
-    const key = [CZBOOKS_SITE, workId, chapter.id];
-    if (chapter.id !== chapterId) {
-      const cached = await readNovelChapter(key).catch(() => null);
-      abortSignal.throwIfAborted();
+function novelLoader(adapter, workId, currentPage, saveCatalog) {
+  return async (chapter, signal) => {
+    const fromPage = currentPage && currentPage.chapterId === chapter.id;
+    if (!fromPage || adapter.paginatedChapters || !navigator.onLine) {
+      const cached = await readNovelChapter([adapter.siteName, workId, chapter.id]).catch(() => null);
+      signal.throwIfAborted();
       if (cached) return cached;
+      if (!fromPage && !navigator.onLine) throw new Error('離線時無法下載本章。');
     }
-    if (!navigator.onLine && chapter.id !== chapterId) throw new Error('離線時無法下載本章。');
-    const doc = chapter.id === chapterId ? root : await readCzbooksPage(chapter.url, abortSignal);
-    const heading = doc.querySelector('.chapter-detail h1.name')?.textContent.trim() || '';
-    const headingTitle = heading.replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '');
-    const paragraphs = czbooksParagraphs(doc, headingTitle);
-    abortSignal.throwIfAborted();
+    const url = fromPage ? currentPage.address : new URL(chapter.url);
+    const doc = fromPage ? currentPage.root : await (adapter.readPage || readNovelPage)(url, signal);
+    const content = await adapter.readChapter(doc, url, signal, chapter);
+    signal.throwIfAborted();
     try {
       const evicted = await putNovelChapter({
-        site: CZBOOKS_SITE, workId, chapterId: chapter.id,
-        workTitle: workTitle || /^《([^》]+)》/.exec(heading)?.[1] || workId,
-        chapterTitle: chapter.catalogTitle || (workTitle ? chapter.title : headingTitle || chapter.id),
+        site: adapter.siteName, workId, chapterId: chapter.id,
+        workTitle: currentPage?.workTitle || content.workTitle || workId,
+        chapterTitle: chapter.catalogTitle || (currentPage ? chapter.title : content.chapterTitle || chapter.id),
         order: chapter.order
-      }, paragraphs);
+      }, content.paragraphs);
       getShelfEvents().announce({kind: 'novel-saved', evicted});
     } catch (error) {
       chapter.cacheFailed = true;
       console.warn('[KomaGlide]', error.message);
-      return paragraphs;
+      return content.paragraphs;
     }
     void saveCatalog?.();
     void rememberSite();
-    return paragraphs;
+    return content.paragraphs;
   };
 }
 
-async function refreshCzbooksCatalog(bookUrl, workId, signal, update, initialChapter) {
+async function refreshNovelCatalog(adapter, bookUrl, workId, signal, update, initialChapter) {
   if (!navigator.onLine) return;
-  const root = await readCzbooksPage(bookUrl.href, signal);
-  const fresh = czbooksCatalog(root, bookUrl, workId, initialChapter);
+  const root = await (adapter.readPage || readNovelPage)(bookUrl, signal);
+  const fresh = await adapter.catalog(root, bookUrl, workId, initialChapter, signal);
   signal.throwIfAborted();
   await update(fresh);
 }
 
-function detectCzbooks(root, address) {
-  if (address.hostname !== 'czbooks.net') return null;
-  const route = /^\/n\/([a-z0-9]+)(?:\/([a-z0-9]+))?\/?$/i.exec(address.pathname);
-  if (!route) return null;
-  const [, workId, chapterId] = route;
-  const title = root.querySelector(chapterId ? '.chapter-detail h1.name' : '.novel-detail h1.title');
-  if (!title || (chapterId && !root.querySelector('.chapter-detail .content'))) return null;
-
-  const bookUrl = new URL('/n/' + workId, address);
-  const wrappedTitle = /^《([^》]+)》/.exec(title.textContent.trim());
-  const workTitle = wrappedTitle?.[1] || title.textContent.trim().replace(/\s*《目錄》$/, '');
-
+// The catalog and the reading site can be different origins. Carry only the
+// selected book's catalog through the site's own top-level chapter navigation.
+async function novelLaunchSlot(adapter, workId, chapterId) {
+  const key = novelStorageKey(adapter, workId) + '.launch.' + chapterId;
+  if (typeof GM_getTab !== 'function' || typeof GM_saveTab !== 'function') {
+    return {read: () => read(key), write: value => write(key, value)};
+  }
+  const tab = await new Promise(resolve => GM_getTab(resolve));
   return {
-    title,
-    async open(signal) {
-      let fullCatalog = chapterId ? await readNovelCatalog(workId).catch(() => null) : czbooksCatalog(root, bookUrl, workId);
-      if (chapterId && !fullCatalog?.some(chapter => chapter.id === chapterId)) fullCatalog = null;
-      let savedCatalog = chapterId ? fullCatalog : null;
-      const chapterName = title.textContent.trim().replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '') || workTitle;
-      const chapters = fullCatalog?.slice() || [{id: chapterId, title: chapterName, url: address.href}];
-      const saveCatalog = async () => {
-        const entries = fullCatalog;
-        if (entries && entries !== savedCatalog && await saveNovelCatalog(workId, entries).catch(() => false)) {
-          savedCatalog = entries;
-        }
-      };
-      void saveCatalog();
-      void write(PREFIX + 'novel-shelf-entry', bookUrl.href).catch(() => {});
-      return {
-        chapters, workTitle, siteName: CZBOOKS_SITE, initialChapter: chapterId,
-        storageKey: czbooksNovelStorageKey(workId), cacheFailure: t('novelCacheFailed'),
-        loadChapter: czbooksLoader(workId, workTitle, chapterId, root, saveCatalog),
-        partialCatalog: !fullCatalog,
-        refreshCatalog: chapterId ? (signal, update) => refreshCzbooksCatalog(bookUrl, workId, signal, async fresh => {
-          fullCatalog = fresh;
-          update(fresh);
-          await saveCatalog();
-        }, chapterId) : undefined,
-      };
-    },
+    read: () => tab.novelLaunch,
+    write(value) {
+      if (value) tab.novelLaunch = value;
+      else delete tab.novelLaunch;
+      return GM_saveTab(tab);
+    }
+  };
+}
+
+async function pendingNovelLaunch(adapter, book, address) {
+  const {workId, chapterId} = book;
+  const slot = await novelLaunchSlot(adapter, workId, chapterId);
+  const pending = await slot.read();
+  if (!pending) return;
+  if (pending.expires <= Date.now()) {
+    await slot.write(null);
+    return;
+  }
+  if (pending.workId !== workId || pending.targetPath !== address.pathname ||
+      webUrl(pending.sourceUrl)?.origin !== adapter.bookUrl(workId, address).origin) return;
+  if (address.origin === adapter.readingOrigin) await slot.write(null);
+  return pending;
+}
+
+async function startNovelLaunch(adapter, book, address, chapterId, destination, signal, chapters) {
+  const slot = await novelLaunchSlot(adapter, book.workId, chapterId);
+  signal.throwIfAborted();
+  await slot.write({expires: Date.now() + 120_000, workId: book.workId, workTitle: book.workTitle,
+    sourceUrl: address.href, targetPath: destination.pathname,
+    chapters: chapters?.map(({id, title}) => [id, title]) || null});
+  if (signal.aborted) {
+    await slot.write(null);
+    signal.throwIfAborted();
+  }
+  location.assign(destination.href);
+}
+
+async function openSourceNovel(adapter, book, root, address, signal, pending) {
+  const {workId, chapterId, chapterTitle} = book;
+  const workTitle = pending?.workTitle || book.workTitle;
+  const bookUrl = adapter.bookUrl(workId, address);
+  const moveToReader = adapter.readingOrigin && adapter.readingOrigin !== address.origin;
+  if (moveToReader && chapterId) {
+    const destination = adapter.readingPageUrl(address);
+    if (pending) location.replace(destination.href);
+    else await startNovelLaunch(adapter, book, address, chapterId, destination, signal);
+    return;
+  }
+  let fullCatalog;
+  if (pending?.chapters) {
+    fullCatalog = pending.chapters.map(([id, title], index) => ({
+      id, title, order: index + 1, url: adapter.chapterUrl(workId, id, address).href
+    }));
+  } else if (chapterId) {
+    fullCatalog = await readNovelCatalog(workId).catch(() => null);
+  } else {
+    fullCatalog = await adapter.catalog(root, bookUrl, workId, undefined, signal);
+    if (moveToReader) {
+      const first = fullCatalog[0];
+      await startNovelLaunch(adapter, book, address, first.id,
+        adapter.catalogEntryUrl(workId, first, address), signal, fullCatalog);
+      return;
+    }
+  }
+  signal.throwIfAborted();
+  if (chapterId && !fullCatalog?.some(chapter => chapter.id === chapterId)) fullCatalog = null;
+  let savedCatalog = chapterId && !pending?.chapters ? fullCatalog : null;
+  const chapters = fullCatalog?.slice() || [{
+    id: chapterId, title: chapterTitle, order: book.order, url: adapter.chapterUrl(workId, chapterId, address).href
+  }];
+  const saveCatalog = async () => {
+    const entries = fullCatalog;
+    if (entries && entries !== savedCatalog && await saveNovelCatalog(workId, entries).catch(() => false)) {
+      savedCatalog = entries;
+    }
+  };
+  void saveCatalog();
+  const shelfEntry = bookUrl.origin === address.origin ? bookUrl : address;
+  void write(PREFIX + 'novel-shelf-entry', shelfEntry.href).catch(() => {});
+  return {
+    chapters, workTitle, siteName: adapter.siteName, initialChapter: pending?.chapters ? undefined : chapterId,
+    storageKey: novelStorageKey(adapter, workId), cacheFailure: t('novelCacheFailed'),
+    loadChapter: novelLoader(adapter, workId, {chapterId, workTitle, root, address}, saveCatalog),
+    partialCatalog: !fullCatalog,
+    refreshCatalog: chapterId && !pending?.chapters ? (signal, update) => refreshNovelCatalog(adapter, bookUrl, workId, signal, async fresh => {
+      fullCatalog = fresh;
+      update(fresh);
+      await saveCatalog();
+    }, chapterId) : undefined,
   };
 }
 
@@ -3488,6 +3532,9 @@ function showNovelReader(source, request, onClose) {
 
 function openShelfNovel(chapter, related, close) {
   const [site, workId, initialChapter] = chapter.key;
+  const adapter = novelSiteFor(location.hostname);
+  if (!adapter || adapter.siteName !== site) throw new Error(t('invalidChapterUrl'));
+  const address = new URL(location.href);
   const editedTitles = new Map(related.filter(item => item.chapterTitleEdited)
     .map(item => [item.key[2], item.chapterTitle]));
   const catalogTitles = entries => entries.map(item => ({
@@ -3495,22 +3542,22 @@ function openShelfNovel(chapter, related, close) {
   }));
   return showNovelReader({
     chapters: related.map(item => ({id: item.key[2], title: item.chapterTitle, order: item.order,
-      url: new URL('/n/' + encodeURIComponent(workId) + '/' + encodeURIComponent(item.key[2]), location.origin).href})),
+      url: adapter.chapterUrl(workId, item.key[2], address).href})),
     workTitle: chapter.workTitle,
     siteName: site,
     initialChapter,
-    storageKey: czbooksNovelStorageKey(workId),
+    storageKey: novelStorageKey(adapter, workId),
     closeLabel: t('backToLibrary'),
     cacheFailure: t('novelCacheFailed'),
     // Cache publisher metadata when an open reader fetches a removed chapter again.
-    loadChapter: czbooksLoader(workId),
+    loadChapter: novelLoader(adapter, workId),
     partialCatalog: true,
     async refreshCatalog(signal, update) {
       const saved = await readNovelCatalog(workId).catch(() => null);
       if (signal.aborted) return;
       if (saved?.length) update(catalogTitles(saved));
-      const bookUrl = new URL('/n/' + encodeURIComponent(workId), location.origin);
-      await refreshCzbooksCatalog(bookUrl, workId, signal, async fresh => {
+      const bookUrl = adapter.bookUrl(workId, address);
+      await refreshNovelCatalog(adapter, bookUrl, workId, signal, async fresh => {
         update(catalogTitles(fresh));
         await saveNovelCatalog(workId, fresh);
       });
@@ -3518,8 +3565,11 @@ function openShelfNovel(chapter, related, close) {
   }, new AbortController(), close);
 }
 
-function runCzbooksNovel() {
-  const book = detectCzbooks(document.documentElement, new URL(location.href));
+function runSourceNovel() {
+  const address = new URL(location.href);
+  const adapter = novelSiteFor(address.hostname);
+  const root = document.documentElement;
+  const book = adapter?.detect(root, address);
   if (!book) return false;
   const launch = document.createElement('button');
   launch.type = 'button';
@@ -3527,21 +3577,22 @@ function runCzbooksNovel() {
   launch.style.cssText = 'margin:8px 0 14px;padding:8px 14px;border:1px solid #305c46;border-radius:5px;color:#fff;background:#305c46;font:600 14px system-ui;cursor:pointer';
   book.title.after(launch);
   let active;
-  async function open() {
-    if (active) return;
+  async function open(pending) {
+    if (active || !root.isConnected) return;
     const request = new AbortController();
     active = request;
     disposeSourceNovel = () => request.abort();
     launch.disabled = true;
     launch.textContent = '載入章節目錄…';
     try {
-      const source = await book.open(request.signal);
-      if (request.signal.aborted) return;
+      const source = await openSourceNovel(adapter, book, root, address, request.signal, pending);
+      if (!source || request.signal.aborted) return;
       disposeSourceNovel = showNovelReader(source, request, () => {
         disposeSourceNovel = undefined;
         active = null;
         launch.disabled = false;
         launch.focus({preventScroll:true});
+        if (pending) location.assign(pending.sourceUrl);
       });
     } catch (error) {
       disposeSourceNovel = undefined;
@@ -3553,9 +3604,214 @@ function runCzbooksNovel() {
     }
     launch.textContent = 'KomaGlide 小說閱讀器';
   }
-  launch.onclick = open;
+  // Some catalog links redirect, while others first land on a full chapter
+  // on the catalog origin. In both cases mount the reader on its storage origin.
+  let pending = adapter.readingOrigin && book.chapterId
+    ? pendingNovelLaunch(adapter, book, address).catch(() => null) : null;
+  launch.onclick = async () => open(await pending);
+  if (pending) void pending.then(value => {
+    pending = null;
+    if (value) void open(value);
+  });
+  // Browsers may restore the catalog from their back/forward cache after navigation.
+  if (adapter.readingOrigin && adapter.readingOrigin !== address.origin) {
+    window.addEventListener('pageshow', event => {
+      if (!event.persisted) return;
+      active = null;
+      disposeSourceNovel = undefined;
+      launch.disabled = false;
+      launch.textContent = 'KomaGlide 小說閱讀器';
+    });
+  }
   return true;
 }
+
+  function czbooksParagraphs(doc, chapterTitle) {
+  const body = doc.querySelector('.chapter-detail .content');
+  if (!body) throw new Error('找不到小說正文');
+  const clean = body.cloneNode(true);
+  clean.querySelectorAll('script,style,iframe,ins,noscript,[hidden],[aria-hidden="true"]').forEach(node => node.remove());
+  for (const br of clean.querySelectorAll('br')) br.replaceWith('\n');
+  for (const block of clean.querySelectorAll('p,div')) block.after('\n');
+  const paragraphs = clean.textContent.split(/\n+/).map(line => line.trim()).filter(Boolean);
+  if (chapterTitle && paragraphs[0] === chapterTitle) paragraphs.shift();
+  if (/^[（(]本章完[）)]$/.test(paragraphs.at(-1))) paragraphs.pop();
+  if (!paragraphs.length) throw new Error('小說正文是空的');
+  return paragraphs;
+}
+
+function czbooksCatalog(catalog, bookUrl, workId, chapterId) {
+  const chapters = new Map();
+  for (const link of catalog.querySelectorAll('#chapter-list a[href]')) {
+    const url = webUrl(link.getAttribute('href'), bookUrl);
+    if (url?.origin !== bookUrl.origin) continue;
+    const parts = url.pathname.split('/');
+    const id = parts[3];
+    const name = link.textContent.trim().replace(/^\d+\.\s*/, '');
+    if (parts.length !== 4 || parts[1] !== 'n' || parts[2] !== workId ||
+        !/^[a-z0-9]+$/i.test(id) || !name || chapters.has(id)) continue;
+    url.hash = '';
+    chapters.set(id, {id, title: name, url: url.href});
+  }
+  if (!chapters.size || (chapterId && !chapters.has(chapterId))) throw new Error('找不到章節目錄');
+  const ordered = [...chapters.values()];
+  ordered.forEach((chapter, index) => { chapter.order = index + 1; });
+  return ordered;
+}
+
+novelAdapters.push({
+  id: 'czbooks',
+  siteName: '小說狂人',
+  matchesHost: hostname => hostname === 'czbooks.net',
+  bookUrl: (workId, address) => new URL('/n/' + encodeURIComponent(workId), address),
+  chapterUrl: (workId, chapterId, address) =>
+    new URL('/n/' + encodeURIComponent(workId) + '/' + encodeURIComponent(chapterId), address),
+  catalog: czbooksCatalog,
+  detect(root, address) {
+    const route = /^\/n\/([a-z0-9]+)(?:\/([a-z0-9]+))?\/?$/i.exec(address.pathname);
+    if (!route) return null;
+    const [, workId, chapterId] = route;
+    const title = root.querySelector(chapterId ? '.chapter-detail h1.name' : '.novel-detail h1.title');
+    if (!title || (chapterId && !root.querySelector('.chapter-detail .content'))) return null;
+
+    const heading = title.textContent.trim();
+    const workTitle = /^《([^》]+)》/.exec(heading)?.[1] || heading.replace(/\s*《目錄》$/, '');
+    const chapterTitle = heading.replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '') || workTitle;
+    return {workId, chapterId, title, workTitle, chapterTitle};
+  },
+  readChapter(doc) {
+    const heading = doc.querySelector('.chapter-detail h1.name')?.textContent.trim() || '';
+    const chapterTitle = heading.replace(/^《[^》]+》\s*(?:\d+\.\s*)?/, '');
+    const workTitle = /^《([^》]+)》/.exec(heading)?.[1];
+    return {paragraphs: czbooksParagraphs(doc, chapterTitle), chapterTitle, workTitle};
+  },
+});
+
+const novel543CatalogOrigin = 'https://www.novel543.com';
+const novel543ReadingOrigin = 'https://look.twword.com';
+const novel543ChapterPath = /^\/(\d+)\/(\d+_(\d+))(?:_([1-9]\d*))?\.html$/;
+const novel543PageSuffix = /\s*[（(](\d+)\s*\/\s*(\d+)[）)]\s*$/;
+
+function novel543ChapterUrl(workId, chapterId) {
+  return new URL('/' + workId + '/' + chapterId + '.html', novel543ReadingOrigin);
+}
+
+function novel543WorkTitle(doc, workId) {
+  const breadcrumb = doc.querySelector('.breadcrumb a[href="/' + workId + '/"]')?.textContent.trim();
+  const description = doc.querySelector('meta[name="description"]')?.content || '';
+  return breadcrumb || /^(.+?)[,，]\1小說閱讀/.exec(description)?.[1] || description.split(',')[0].trim() || workId;
+}
+
+async function readNovel543Page(url, signal) {
+  const catalog = url.origin === novel543CatalogOrigin && /^\/\d+\/dir$/.test(url.pathname);
+  const chapter = url.origin === novel543ReadingOrigin && novel543ChapterPath.test(url.pathname);
+  if (!catalog && !chapter) throw new Error('無效的稷下書院網址');
+  if (url.origin === location.origin) return readNovelPage(url, signal);
+  if (!catalog || location.origin !== novel543ReadingOrigin) throw new Error('請從稷下書院章節頁開啟');
+
+  // The reader and its public directory are served on different origins.
+  signal.throwIfAborted();
+  let request;
+  const abort = () => request?.abort();
+  const html = await new Promise((resolve, reject) => {
+    const fail = () => reject(new Error('無法讀取稷下書院目錄'));
+    request = GM_xmlhttpRequest({method: 'GET', url: url.href, timeout: 20000, redirect: 'error',
+      onload(response) {
+        if (response.status !== 200 || (response.finalUrl && response.finalUrl !== url.href)) return fail();
+        resolve(response.responseText);
+      },
+      onerror: fail, ontimeout: fail, onabort: fail
+    });
+    signal.addEventListener('abort', abort, {once: true});
+  }).finally(() => signal.removeEventListener('abort', abort));
+  signal.throwIfAborted();
+  return new DOMParser().parseFromString(html, 'text/html');
+}
+
+async function novel543Catalog(doc, bookUrl, workId, chapterId, signal) {
+  // The book overview links to the full directory and only shows recent chapters.
+  if (!doc.querySelector('.chaplist ul.all') && doc.querySelector('.info a[href$="/dir"]')) {
+    doc = await readNovel543Page(bookUrl, signal);
+  }
+  const entries = new Map();
+  for (const link of doc.querySelectorAll('.chaplist ul.all a[href]')) {
+    const url = webUrl(link.getAttribute('href'), bookUrl);
+    const route = url?.origin === bookUrl.origin && novel543ChapterPath.exec(url.pathname);
+    const title = link.textContent.trim();
+    if (!route || route[1] !== workId || route[4] || !title || entries.has(route[2])) continue;
+    entries.set(route[2], {id: route[2], title, url: novel543ChapterUrl(workId, route[2]).href,
+      order: Number(route[3])});
+  }
+  if (!entries.size || (chapterId && !entries.has(chapterId))) throw new Error('找不到章節目錄');
+  // The directory can display in descending order. Its URLs retain publication order.
+  const chapters = [...entries.values()].sort((a, b) => a.order - b.order);
+  chapters.forEach((entry, index) => { entry.order = index + 1; });
+  return chapters;
+}
+
+async function readNovel543Chapter(initialDoc, address, signal, chapter) {
+  const route = novel543ChapterPath.exec(address.pathname);
+  if (!route || address.origin !== novel543ReadingOrigin || route[2] !== chapter.id) throw new Error('無效的章節網址');
+  const [, workId, chapterId] = route;
+  const initialPage = Number(route[4] || 1);
+  let url = novel543ChapterUrl(workId, chapterId);
+  let total, chapterTitle, workTitle;
+  const paragraphs = [];
+  for (let page = 1; ; page++) {
+    signal.throwIfAborted();
+    const doc = page === initialPage ? initialDoc : await readNovel543Page(url, signal);
+    const heading = doc.querySelector('.chapter-content h1')?.textContent.trim();
+    if (!heading) throw new Error('找不到章節標題');
+    const suffix = novel543PageSuffix.exec(heading);
+    if (suffix && (Number(suffix[1]) !== page || Number(suffix[2]) < page ||
+        (total && total !== Number(suffix[2])))) throw new Error('章節分頁不符');
+    if (suffix) total = Number(suffix[2]);
+    if (page === 1) {
+      chapterTitle = heading.replace(novel543PageSuffix, '');
+      workTitle = novel543WorkTitle(doc, workId);
+    }
+    const lines = [...doc.querySelectorAll('.chapter-content .content > p')].map(p => p.textContent.trim()).filter(Boolean);
+    if (!lines.length) throw new Error('小說正文是空的');
+    paragraphs.push(...lines);
+    // The site labels both the next part and the next chapter 「下一章」.
+    const nextPage = [...doc.querySelectorAll('.foot-nav a[href]')].map(a => webUrl(a.getAttribute('href'), url))
+      .find(link => {
+        const next = link?.origin === novel543ReadingOrigin && novel543ChapterPath.exec(link.pathname);
+        return next && next[1] === workId && next[2] === chapterId && Number(next[4]) === page + 1;
+      });
+    if (!nextPage) {
+      if (page < initialPage || page < total) throw new Error('找不到章節續頁');
+      break;
+    }
+    url = nextPage;
+  }
+  return {paragraphs, workTitle, chapterTitle};
+}
+
+novelAdapters.push({
+  id: 'novel543', siteName: '稷下書院', readingOrigin: novel543ReadingOrigin, paginatedChapters: true,
+  matchesHost: host => host === 'www.novel543.com' || host === 'look.twword.com',
+  bookUrl: workId => new URL('/' + workId + '/dir', novel543CatalogOrigin),
+  chapterUrl: novel543ChapterUrl,
+  readingPageUrl: address => new URL(address.pathname, novel543ReadingOrigin),
+  catalogEntryUrl: (workId, chapter) => new URL('/' + workId + '/' + chapter.id + '.html', novel543CatalogOrigin),
+  catalog: novel543Catalog, readPage: readNovel543Page, readChapter: readNovel543Chapter,
+  detect(root, address) {
+    const book = /^\/(\d+)(?:\/dir)?\/?$/.exec(address.pathname);
+    if (address.origin === novel543CatalogOrigin && book) {
+      const title = root.querySelector('.info h1.title');
+      if (!title) return null;
+      const workTitle = title.textContent.trim().replace(/\s+章[節节]列表$/, '');
+      return {workId: book[1], title, workTitle};
+    }
+    const route = novel543ChapterPath.exec(address.pathname);
+    const title = root.querySelector('.chapter-content h1');
+    if (![novel543ReadingOrigin, novel543CatalogOrigin].includes(address.origin) || !route || !title ||
+        !root.querySelector('.chapter-content .content > p')) return null;
+    return {workId: route[1], chapterId: route[2], order: Number(route[3]), title, workTitle: novel543WorkTitle(root, route[1]),
+      chapterTitle: title.textContent.trim().replace(novel543PageSuffix, '')};
+  }
+});
 
 
   function detectChapter(root = document, address = new URL(location.href)) {
@@ -5922,7 +6178,7 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
     registerMenu(t('openKomaGlideLibrary'), openShelf);
     registerMenu(t('novelShelf'), openNovelShelf);
     if (location.hash.startsWith(SHELF_HASH)) displayShelf();
-    else if (!runCzbooksNovel()) runSource();
+    else if (!runSourceNovel()) runSource();
   }
   if (location.hash.startsWith(SHELF_HASH)) {
     document.komaGlideShelfActive = true;

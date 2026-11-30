@@ -61,24 +61,34 @@
   }
 
   async function openNovelShelf() {
-    // Older caches predate the shared novel entry and were stored on czbooks.net.
-    const entry = webUrl(await read(PREFIX + 'novel-shelf-entry')) || new URL('https://czbooks.net/');
-    entry.hash = SHELF_HASH + 'novels';
-    if (entry.origin === location.origin && (!navigator.onLine || location.hash.startsWith(SHELF_HASH))) {
-      showLocalShelf(entry.hash);
+    const localSite = novelSiteFor(location.hostname);
+    const origin = localSite?.readingOrigin || location.origin;
+    if (localSite && origin === location.origin && (!navigator.onLine || location.hash.startsWith(SHELF_HASH))) {
+      showLocalShelf(SHELF_HASH + 'novels');
       return;
     }
+    // Older caches predate the shared novel entry and were stored on czbooks.net.
+    const last = webUrl(await read(PREFIX + 'novel-shelf-entry'));
+    let entry = last || new URL('https://czbooks.net/');
+    if (localSite && last?.origin !== origin) {
+      const saved = webUrl(await read(PREFIX + 'shelf-entry.' + origin));
+      entry = saved?.origin === origin ? saved : new URL(origin === location.origin ? location.href : origin);
+    }
+    entry.hash = SHELF_HASH + 'novels';
     return openShelfTab(entry);
   }
 
   async function openShelf() {
-    if (location.hostname === 'czbooks.net' && !navigator.onLine) {
+    const localSite = novelSiteFor(location.hostname);
+    const origin = localSite?.readingOrigin || location.origin;
+    if (!navigator.onLine && localSite && origin === location.origin) {
       showLocalShelf(SHELF_HASH + 'shelf');
       return;
     }
     const siteEntry = origin => read(PREFIX + 'shelf-entry.' + origin);
-    const current = webUrl(await siteEntry(location.origin));
-    let entry = current?.origin === location.origin ? current : null;
+    const current = webUrl(await siteEntry(origin));
+    let entry = current?.origin === origin ? current : null;
+    if (!entry && origin !== location.origin) entry = new URL(origin);
     if (!entry) {
       const last = webUrl(await read(PREFIX + 'last-shelf-site'));
       const saved = last && webUrl(await siteEntry(last.origin));
@@ -138,6 +148,7 @@
   const siteAdapters = [];
   /* INSERT_SITE_ADAPTERS */
   /* INSERT_NOVEL_READER */
+  /* INSERT_NOVEL_ADAPTERS */
 
   function detectChapter(root = document, address = new URL(location.href)) {
     for (const adapter of siteAdapters) {
@@ -1712,7 +1723,7 @@
     registerMenu(t('openKomaGlideLibrary'), openShelf);
     registerMenu(t('novelShelf'), openNovelShelf);
     if (location.hash.startsWith(SHELF_HASH)) displayShelf();
-    else if (!runCzbooksNovel()) runSource();
+    else if (!runSourceNovel()) runSource();
   }
   if (location.hash.startsWith(SHELF_HASH)) {
     document.komaGlideShelfActive = true;

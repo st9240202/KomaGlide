@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.46
+// @version      0.7.47
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -17,6 +17,8 @@
 // @grant        GM.setValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_getTab
+// @grant        GM_saveTab
 // @grant        GM_openInTab
 // @grant        GM.openInTab
 // @grant        GM_registerMenuCommand
@@ -30,4 +32,5 @@
 // @connect      hamreus.com
 // @connect      manhuapi.dwdghg.com
 // @connect      nhentai.net
+// @connect      www.novel543.com
 // ==/UserScript==
