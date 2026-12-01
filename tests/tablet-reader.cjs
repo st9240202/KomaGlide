@@ -105,6 +105,11 @@ async function run() {
       await page.locator('#settings-open').tap();
       await page.locator('#writing').selectOption(writing);
       await page.getByRole('button', {name: '關閉設定'}).tap();
+      assert.ok(await page.locator('#reader').evaluate(reader => {
+        const title = reader.querySelector('.chapter-heading').getBoundingClientRect();
+        const prose = reader.querySelector('#prose').getBoundingClientRect();
+        return title.height < 36 && prose.top - reader.getBoundingClientRect().top < 70;
+      }), 'A compact chapter heading leaves space for paged and vertical text');
       const before = Number((await page.locator('#percent').innerText()).split(' / ')[0]);
       const prose = await page.locator('#prose').boundingBox();
       const x = prose.x + prose.width / 2, y = prose.y + prose.height / 2;

@@ -72,11 +72,11 @@ aside { padding: clamp(22px, 3vw, 42px); overflow: auto; background: var(--side)
 .chapter-name { min-width: 0; overflow-wrap: anywhere; }
 .chapter-link[aria-current] { color: var(--accent); background: var(--wash); font-weight: 700; box-shadow: inset 2px 0 var(--accent); }
 main { overflow: auto; scrollbar-gutter: stable; }
-article { margin: auto; max-width: 43rem; padding: clamp(34px, 5.5vw, 80px) clamp(22px, 3.5vw, 50px) 64px; box-sizing: content-box; }
-.chapter-label { display: flex; align-items: center; gap: 11px; color: var(--stamp); font-size: 13px; letter-spacing: .12em; }
-.chapter-label::before { content: ""; width: 29px; border-top: 1px solid; }
-h1 { font: 700 clamp(32px, 4vw, 54px)/1.35 var(--serif); letter-spacing: .045em; margin: 14px 0 8px; }
-.meta { font-size: 13px; color: var(--muted); margin: 0 0 29px; }
+article { margin: auto; max-width: 43rem; padding: clamp(16px, 2vh, 24px) clamp(22px, 3.5vw, 50px) 64px; box-sizing: content-box; }
+.chapter-heading { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.chapter-label { flex: none; color: var(--muted); font-size: 12px; }
+h1 { min-width: 0; font: 600 clamp(20px, 2vw, 26px)/1.4 var(--serif); margin: 0; overflow-wrap: anywhere; }
+.meta { font-size: 12px; color: var(--muted); margin: 6px 0 12px; }
 .prose { border-top: 1px solid var(--line); padding-top: 12px; font: var(--size)/var(--leading) var(--serif); letter-spacing: .035em; overflow-wrap: anywhere; }
 .prose p { margin: 1em 0 0; }
 #chapter-end { margin: 38px 0 0; border-top: 1px solid var(--line); padding-top: 18px; text-align: right; }
@@ -172,7 +172,7 @@ input { width: 100%; accent-color: var(--accent); }
   #contents-open { display: block; }
   #contents-open,#settings-open { padding-inline: 6px; min-width: 44px; }
   #settings-open b { display: none; }
-  article { padding: 32px 22px 40px; }
+  article { padding: 16px 22px 40px; }
   main { scrollbar-gutter: auto; }
   footer { gap: 2px; padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right)); }
   #steps { gap: 4px; }
@@ -192,17 +192,18 @@ input { width: 100%; accent-color: var(--accent); }
 }
 #reader:is([data-mode="paged"], [data-writing="vertical"]) article {
   box-sizing: border-box; height: 100%; max-width: 53rem;
-  display: grid; grid-template-rows: auto auto auto minmax(0, 1fr);
-  padding: clamp(12px, 3vh, 32px) clamp(18px, 4vw, 52px);
+  display: grid; grid-template-rows: auto minmax(0, 1fr);
+  padding: 12px clamp(18px, 4vw, 52px);
 }
-#reader:is([data-mode="paged"], [data-writing="vertical"]) article:has(#chapter-status:not([hidden])) { grid-template-rows: auto auto auto auto minmax(0, 1fr); }
+#reader:is([data-mode="paged"], [data-writing="vertical"]) article:has(#chapter-status:not([hidden])) { grid-template-rows: auto auto minmax(0, 1fr); }
 #chapter-status { margin: 0 0 8px; color: var(--muted); font-size: 14px; }
+#reader:is([data-mode="paged"], [data-writing="vertical"]) .chapter-heading {
+  padding-bottom: 8px; margin-bottom: 12px; border-bottom: 1px solid var(--line);
+}
 #reader:is([data-mode="paged"], [data-writing="vertical"]) h1 {
-  margin: 5px 0; font-size: clamp(23px, 3vw, 36px);
+  font-size: 18px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
-#reader:is([data-mode="paged"], [data-writing="vertical"]) .meta {
-  margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line);
-}
+#reader:is([data-mode="paged"], [data-writing="vertical"]) .meta { display: none; }
 #reader:is([data-mode="paged"], [data-writing="vertical"]) .prose {
   min-width: 0; min-height: 0; overflow: auto; padding: 0; border: 0; overflow-anchor: none;
 }
@@ -210,7 +211,7 @@ input { width: 100%; accent-color: var(--accent); }
 #reader[data-writing="vertical"] .prose { writing-mode: vertical-rl; text-orientation: mixed; }
 #reader .prose p { margin: 0; }
 #reader .prose p + p { margin-block-start: 1em; }
-#reader[data-mode="scroll"][data-writing="horizontal"] .prose { padding-top: calc(12px + 1em); }
+#reader[data-mode="scroll"][data-writing="horizontal"] .prose { padding-top: 16px; }
 #reader[data-mode="scroll"], #reader[data-mode="scroll"][data-writing="vertical"] .prose { overscroll-behavior: contain; }
 #reader[data-mode="paged"], #reader[data-mode="paged"] .prose { touch-action: pan-y pinch-zoom; }
 #reader[data-mode="paged"] .prose { overflow: hidden; }
@@ -260,7 +261,7 @@ html.native-scroll body { height: auto; min-height: 100dvh; display: block; }
   </aside>
   <main id="reader" tabindex="0" aria-labelledby="chapter-title">
     <article>
-      <div class="chapter-label" id="number"></div><h1 id="chapter-title" tabindex="-1"></h1>
+      <div class="chapter-heading"><span class="chapter-label" id="number"></span><h1 id="chapter-title" tabindex="-1"></h1></div>
       <p class="meta" id="meta"></p><p id="chapter-status" role="status" hidden></p><div class="prose" id="prose"></div>
       <div id="chapter-end"></div>
     </article>
@@ -594,10 +595,13 @@ function mountNovelReader(document, window, source) {
     const chapter = chapters[current];
     $('number').textContent = '第 ' + (chapter.order ?? current + 1) + ' 章';
     $('chapter-title').textContent = chapter.title;
+    $('chapter-title').title = chapter.title;
     document.title = chapter.title + ' · ' + workTitle + ' · KomaGlide';
     const length = chapter.paragraphs.join('').replace(/[\p{P}\s]/gu, '').length;
-    $('meta').textContent = workTitle + '　／　' + length + ' 字' +
-      (chapter.cacheFailed ? '　／　' + source.cacheFailure : '');
+    $('meta').textContent = workTitle + '　／　' + length + ' 字';
+    // Storage failures remain visible even when compact reading hides metadata.
+    $('chapter-status').hidden = !chapter.cacheFailed;
+    $('chapter-status').textContent = chapter.cacheFailed ? source.cacheFailure : '';
     locateChapter.disabled = false;
     updateChapterNavigation();
     layout(anchor, lastPage);
