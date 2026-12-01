@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>潮汐郵局 · KomaGlide 小說閱讀器</title>
 <style>
 :root {
@@ -42,8 +42,8 @@ button { cursor: pointer; border: 0; background: transparent; }
 button:disabled { opacity: .35; cursor: default; }
 button:hover:enabled { background: var(--wash); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-header, footer { padding-inline: clamp(12px, 2.5vw, 40px); }
-header { display: flex; align-items: center; gap: 14px; min-height: 56px; border-bottom: 1px solid var(--line); }
+header, footer { padding-inline: max(clamp(12px, 2.5vw, 40px), env(safe-area-inset-left)) max(clamp(12px, 2.5vw, 40px), env(safe-area-inset-right)); }
+header { display: flex; align-items: center; gap: 14px; min-height: calc(56px + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); border-bottom: 1px solid var(--line); }
 .header-work { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font: 600 15px var(--serif); }
 header .brand { padding-right: 14px; border-right: 1px solid var(--line); }
 #reader-close { color: var(--muted); white-space: nowrap; }
@@ -57,6 +57,7 @@ header .brand { padding-right: 14px; border-right: 1px solid var(--line); }
 #contents-open { display: none; }
 .layout { min-height: 0; display: grid; grid-template-columns: clamp(232px, 24vw, 316px) minmax(0, 1fr); }
 .layout[data-sidebar-collapsed] { grid-template-columns: minmax(0, 1fr); }
+.layout[data-sidebar-collapsed] ~ footer #contents-open { display: block; }
 aside { padding: clamp(22px, 3vw, 42px); overflow: auto; background: var(--side); border-right: 1px solid var(--line); }
 .cover { position: relative; isolation: isolate; overflow: hidden; background: #365847; color: #faf4db; padding: 19px 21px; width: 100%; max-width: 242px; min-height: 144px; border-left: 6px double #a9b09a; }
 .cover::after { content: ""; position: absolute; z-index: -1; width: 230%; height: 235%; left: -23%; top: 40%; background: repeating-radial-gradient(ellipse, transparent 0 6px, #b4c4a261 7px 8px, transparent 9px 14px); transform: rotate(-16deg); }
@@ -144,10 +145,28 @@ dialog::backdrop { background: #18241d45; }
 .setting label { display: flex; justify-content: space-between; }
 select { width: 100%; padding: 8px; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; }
 input { width: 100%; accent-color: var(--accent); }
+/* Portrait iPads and Split View give the full reading measure to the book.
+   The sidebar preference still applies when there is room in landscape. */
+@media (max-width: 1000px), (orientation: portrait) and (any-pointer: coarse) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  aside, #sidebar-toggle { display: none; }
+  #contents-open { display: block; }
+}
+@media (min-width: 600px) {
+  #contents[open] {
+    width: min(420px, 80vw); border-right: 1px solid var(--line);
+  }
+  #settings { width: min(420px, calc(100% - 48px)); padding: 24px; }
+}
+@media (any-pointer: coarse) {
+  .chapter-link, .step { min-height: 48px; }
+  select, input[type="range"] { min-height: 44px; }
+  select { font-size: 16px; }
+}
 @media (max-width: 760px), (max-height: 540px) and (pointer: coarse) {
   .layout { grid-template-columns: 1fr; }
   aside,#sidebar-toggle { display: none; }
-  header { min-height: 46px; gap: 8px; padding-inline: 12px; }
+  header { min-height: calc(46px + env(safe-area-inset-top)); gap: 8px; padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right)); }
   header .brand { font-size: 16px; padding-right: 9px; }
   #reader-close { font-size: 13px; padding-inline: 4px; }
   #contents-open { display: block; }
@@ -195,6 +214,13 @@ input { width: 100%; accent-color: var(--accent); }
 #reader[data-mode="scroll"], #reader[data-mode="scroll"][data-writing="vertical"] .prose { overscroll-behavior: contain; }
 #reader[data-mode="paged"], #reader[data-mode="paged"] .prose { touch-action: pan-y pinch-zoom; }
 #reader[data-mode="paged"] .prose { overflow: hidden; }
+#reader .prose.spread { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(32px, 4vw, 64px); position: relative; }
+.prose.spread::before { content: ""; position: absolute; inset: 0 auto 0 50%; border-left: 1px solid var(--line); pointer-events: none; }
+.reading-leaf { min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.leaf-body { min-width: 0; min-height: 0; overflow: hidden; }
+.leaf-number { padding-top: 12px; text-align: center; color: var(--muted); font: 13px/1.5 system-ui, sans-serif; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.reading-leaf[aria-hidden="true"] { visibility: hidden; }
+#page-layout-setting[hidden] { display: none; }
 @media (max-height: 480px) {
   #reader:is([data-mode="paged"], [data-writing="vertical"]) article {
     grid-template-rows: auto minmax(0, 1fr); padding-block: 6px;
@@ -203,9 +229,20 @@ input { width: 100%; accent-color: var(--accent); }
 }
 html.native-scroll body { height: auto; min-height: 100dvh; display: block; }
 .native-scroll header { position: sticky; top: 0; z-index: 1; background: var(--paper); }
-.native-scroll #reader { overflow: visible; padding-bottom: 56px; }
+.native-scroll #reader { overflow: visible; padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 .native-scroll footer { position: fixed; inset: auto 0 0; z-index: 1; }
-.native-scroll aside { align-self: start; position: sticky; top: 56px; max-height: calc(100dvh - 112px); }
+.native-scroll aside { align-self: start; position: sticky; top: calc(56px + env(safe-area-inset-top)); max-height: calc(100dvh - 120px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+/* Use the space reclaimed from the chapter rail without stretching long lines. */
+@media (min-width: 1001px) {
+  .layout[data-sidebar-collapsed] #reader article {
+    max-width: clamp(43rem, calc(var(--size) * 40), 60rem);
+  }
+  .layout[data-sidebar-collapsed] #reader:is([data-mode="paged"], [data-writing="vertical"]) article {
+    max-width: 78rem;
+  }
+}
+#reader[data-mode="paged"][data-writing="horizontal"][data-page-layout="double"] article { max-width: 78rem; }
+.layout[data-sidebar-collapsed] #reader[data-mode="paged"][data-writing="horizontal"][data-page-layout="single"] article { max-width: clamp(43rem, calc(var(--size) * 40), 60rem); }
 </style>
 </head>
 <body>
@@ -254,6 +291,7 @@ html.native-scroll body { height: auto; min-height: 100dvh; display: block; }
   <div class="dialog-head"><h2 id="settings-title">閱讀設定</h2><button aria-label="關閉設定">×</button></div>
   <div class="setting"><label for="mode">閱讀模式</label><select id="mode" aria-describedby="gesture-hint"><option value="scroll">連續捲動</option><option value="paged">逐頁翻閱</option></select><p class="gesture-hint" id="gesture-hint" hidden></p></div>
   <div class="setting"><label for="writing">文字排列</label><select id="writing"><option value="horizontal">橫排（左起）</option><option value="vertical">直排（右起）</option></select></div>
+  <div class="setting" id="page-layout-setting" hidden><label for="page-layout">頁面配置</label><select id="page-layout" aria-describedby="page-layout-hint"><option value="auto">自動</option><option value="single">單頁</option><option value="double">雙頁</option></select><p class="gesture-hint" id="page-layout-hint">雙頁由左讀到右，每次翻兩頁。空間不足時會顯示單頁。</p></div>
   <div class="setting"><label for="size">字級<output id="size-output" for="size"></output></label><input type="range" id="size" min="16" max="30" step="1" value="20"></div>
   <div class="setting"><label for="leading">行距</label><select id="leading"><option value="1.65">緊湊</option><option value="1.95" selected>標準</option><option value="2.25">寬鬆</option></select></div>
   <fieldset class="palettes"><legend>閱讀配色</legend>
@@ -327,7 +365,7 @@ function mountNovelReader(document, window, source) {
   const scroller = () => nativeScroll() ? document.scrollingElement : vertical() ? prose : reader;
   const readingEdge = () => nativeScroll() ? document.querySelector('header').getBoundingClientRect().bottom :
     blockStart(scroller().getBoundingClientRect());
-  let pages = [], pageIndex = 0;
+  let pages = [], pageIndex = 0, pageSpan = 1;
   // Keep a logical text offset even if changing the layout moves it into the middle of a page.
   let readingAnchor = {paragraph: 0, offset: 0};
   function paragraphNode(text) {
@@ -348,18 +386,42 @@ function mountNovelReader(document, window, source) {
     }));
   }
   // Measure in the actual text area so browser font metrics and writing mode determine each break.
+  function leaf(index) {
+    const page = document.createElement('section');
+    page.className = 'reading-leaf';
+    const body = document.createElement('div');
+    body.className = 'leaf-body';
+    const number = document.createElement('div');
+    number.className = 'leaf-number';
+    number.textContent = String(index + 1);
+    page.setAttribute('aria-label', '第 ' + (index + 1) + ' 頁');
+    page.append(body, number);
+    return page;
+  }
   function paginate() {
     pages = [];
     prose.replaceChildren();
+    const preference = $('page-layout').value;
+    const fontSize = parseFloat(window.getComputedStyle(prose).fontSize);
+    const gap = Math.max(32, Math.min(64, window.innerWidth * 0.04));
+    pageSpan = !vertical() && preference !== 'single' &&
+      prose.clientWidth >= fontSize * (preference === 'double' ? 32 : 40) + gap ? 2 : 1;
+    prose.classList.toggle('spread', pageSpan === 2);
+    let measure = prose;
+    if (pageSpan === 2) {
+      const first = leaf(0);
+      prose.append(first, leaf(1));
+      measure = first.querySelector('.leaf-body');
+    }
     let page = [];
-    const fits = () => vertical() ? prose.scrollWidth <= prose.clientWidth : prose.scrollHeight <= prose.clientHeight;
-    const finish = () => { pages.push(page); page = []; prose.replaceChildren(); };
+    const fits = () => measure.scrollWidth <= measure.clientWidth && measure.scrollHeight <= measure.clientHeight;
+    const finish = () => { pages.push(page); page = []; measure.replaceChildren(); };
     chapters[current].paragraphs.forEach((text, paragraph) => {
       const chars = Array.from(text);
       let index = 0, offset = 0;
       while (index < chars.length) {
         const p = paragraphNode(text.slice(offset));
-        prose.append(p);
+        measure.append(p);
         let count = chars.length - index;
         if (!fits()) {
           let lo = 0, hi = count;
@@ -383,8 +445,17 @@ function mountNovelReader(document, window, source) {
     if (page.length) pages.push(page);
   }
   function showPage(index) {
-    pageIndex = index;
-    prose.replaceChildren(...pages[index].map(part => paragraphNode(part.text)));
+    pageIndex = Math.floor(index / pageSpan) * pageSpan;
+    if (pageSpan === 1) prose.replaceChildren(...pages[pageIndex].map(part => paragraphNode(part.text)));
+    else {
+      const leaves = [pageIndex, pageIndex + 1].map(i => {
+        const page = leaf(i);
+        if (pages[i]) page.querySelector('.leaf-body').append(...pages[i].map(part => paragraphNode(part.text)));
+        else page.setAttribute('aria-hidden', 'true');
+        return page;
+      });
+      prose.replaceChildren(...leaves);
+    }
     prose.scrollTop = prose.scrollLeft = 0;
     updateProgress();
   }
@@ -429,6 +500,8 @@ function mountNovelReader(document, window, source) {
       if (lastPage) readingAnchor = pageStart(target);
       showPage(target);
     } else {
+      pageSpan = 1;
+      prose.classList.remove('spread');
       prose.replaceChildren(...paragraphs.map(paragraphNode));
       prose.scrollLeft = prose.scrollTop = 0;
       if (index || readingAnchor.offset) {
@@ -448,18 +521,22 @@ function mountNovelReader(document, window, source) {
     const area = scroller();
     const distance = vertical() ? area.scrollWidth - area.clientWidth : area.scrollHeight - area.clientHeight;
     const read = vertical() ? Math.abs(area.scrollLeft) : area.scrollTop;
-    const ratio = paged() ? (pageIndex + 1) / pages.length : distance > 0 ? read / distance : 1;
+    const endPage = Math.min(pageIndex + pageSpan, pages.length);
+    const ratio = paged() ? endPage / pages.length : distance > 0 ? read / distance : 1;
     const percent = Math.max(0, Math.min(100, Math.round(ratio * 100)));
     $('bar').value = percent;
     $('progress-label').textContent = paged() ? '本章頁碼' : '本章進度';
-    $('percent').textContent = paged() ? (pageIndex + 1) + ' / ' + pages.length : percent + '%';
+    $('percent').textContent = paged() ? (pageIndex + 1) +
+      (endPage > pageIndex + 1 ? '–' + endPage : '') + ' / ' + pages.length : percent + '%';
     const first = !paged() || pageIndex === 0;
-    const last = !paged() || pageIndex === pages.length - 1;
-    $('previous').textContent = first ? '上一章' : '上一頁';
-    $('next').textContent = last ? '下一章' : '下一頁';
+    const last = !paged() || endPage === pages.length;
+    const previousLabel = pageSpan === 2 ? '前兩頁' : '上一頁';
+    const nextLabel = pageSpan === 2 ? '後兩頁' : '下一頁';
+    $('previous').textContent = first ? '上一章' : previousLabel;
+    $('next').textContent = last ? '下一章' : nextLabel;
     if (partialCatalog) {
-      $('previous').setAttribute('aria-label', first ? '上一章（已存）' : '上一頁');
-      $('next').setAttribute('aria-label', last ? '下一章（已存）' : '下一頁');
+      $('previous').setAttribute('aria-label', first ? '上一章（已存）' : previousLabel);
+      $('next').setAttribute('aria-label', last ? '下一章（已存）' : nextLabel);
     } else {
       $('next').removeAttribute('aria-label');
       $('previous').removeAttribute('aria-label');
@@ -472,7 +549,7 @@ function mountNovelReader(document, window, source) {
     if (current < 0) return;
     state.chapter = chapters[current].id;
     const {paragraph, offset} = position();
-    state.anchor = {paragraph, offset};
+    state.anchor = readingAnchor = {paragraph, offset};
     try { window.localStorage.setItem(chapterProgressKey(state.chapter), JSON.stringify(state.anchor)); }
     catch { /* The work bookmark is also stored with the reading preferences. */ }
     persist();
@@ -639,7 +716,7 @@ function mountNovelReader(document, window, source) {
   settings.querySelector('.dialog-head button').onclick = () => settings.close();
   function step(direction) {
     if (loading || current < 0) return;
-    const target = pageIndex + direction;
+    const target = pageIndex + direction * pageSpan;
     if (paged() && target >= 0 && target < pages.length) {
       readingAnchor = pageStart(target);
       showPage(target);
@@ -772,6 +849,8 @@ function mountNovelReader(document, window, source) {
     root.style.setProperty('--leading', $('leading').value);
     reader.dataset.mode = $('mode').value;
     reader.dataset.writing = $('writing').value;
+    reader.dataset.pageLayout = $('page-layout').value;
+    $('page-layout-setting').hidden = !paged() || vertical();
     document.documentElement.classList.toggle('native-scroll', Boolean(nativeScroll()));
     $('gesture-hint').hidden = false;
     $('gesture-hint').textContent = !paged()
@@ -788,9 +867,10 @@ function mountNovelReader(document, window, source) {
       persist();
     };
   }
-  for (const field of ['size', 'leading', 'mode', 'writing']) {
+  for (const field of ['size', 'leading', 'mode', 'writing', 'page-layout']) {
     const input = $(field);
     if (field === 'size' && Number.isInteger(state.size) && state.size >= 16 && state.size <= 30) input.value = state.size;
+    else if (field === 'size' && window.matchMedia('(min-width: 600px) and (any-pointer: coarse)').matches) input.value = '22';
     if (input.options && [...input.options].some(option => option.value === state[field])) input.value = state[field];
     input.oninput = () => {
       const anchor = current < 0 ? null : position();
@@ -842,9 +922,14 @@ function mountNovelReader(document, window, source) {
     window.addEventListener('online', refresh, {signal});
   }
   let saveTimer;
+  let layoutWidth = reader.clientWidth, layoutHeight = reader.clientHeight;
   for (const area of (source.nativeScroll ? [reader, prose, document] : [reader, prose])) {
     area.addEventListener('scroll', () => {
       if (current < 0 || paged() || (area === document ? !nativeScroll() : area !== scroller())) return;
+      // Rotation can emit a scroll before ResizeObserver. Keep the anchor
+      // from the previous measure until the new layout has restored it.
+      if (reader.clientWidth !== layoutWidth || (!nativeScroll() && reader.clientHeight !== layoutHeight)) return;
+      readingAnchor = position();
       updateProgress();
       if (!saveTimer) saveTimer = setTimeout(() => {
         saveTimer = undefined;
@@ -854,8 +939,12 @@ function mountNovelReader(document, window, source) {
   }
   const resizeObserver = new window.ResizeObserver(() => {
     if (sidebar.getClientRects().length) drawCatalog(desktopToc);
-    if (current < 0) return;
-    if (paged()) layout(readingAnchor);
+    const resized = reader.clientWidth !== layoutWidth ||
+      (!nativeScroll() && reader.clientHeight !== layoutHeight);
+    layoutWidth = reader.clientWidth;
+    layoutHeight = reader.clientHeight;
+    if (current < 0 || loading) return;
+    if (resized) layout(readingAnchor);
     else updateProgress();
   });
   resizeObserver.observe(reader);
