@@ -2,8 +2,12 @@
 (() => {
   'use strict';
 
-  if (window.top !== window.self || document.komaGlideShelfActive ||
-      document.documentElement?.matches('[data-komaglide-opening],[data-komaglide-shelf]')) return;
+  if (window.top !== window.self) return;
+
+  // DOM markers can outlive Stay's JavaScript context. Ask the running
+  // instance to acknowledge before deciding this is a duplicate injection.
+  const probeEvent = 'komaglide:probe';
+  if (!document.dispatchEvent(new Event(probeEvent, {cancelable: true}))) return;
 
   const PREFIX = 'kg1.';
   const SHELF_HASH = '#komaglide/';
@@ -15,9 +19,30 @@
   const write = async (key, value) => typeof manager.setValue === 'function'
     ? manager.setValue(key, value) : GM_setValue(key, value);
 
+  const menuCommands = new Map();
+  let menuRefresh = Promise.resolve();
   function registerMenu(label, action) {
-    if (typeof manager.registerMenuCommand === 'function') return manager.registerMenuCommand(label, action);
-    return GM_registerMenuCommand(label, action);
+    const command = {label, action};
+    menuCommands.set(label, command);
+    command.id = typeof manager.registerMenuCommand === 'function'
+      ? manager.registerMenuCommand(label, action) : GM_registerMenuCommand(label, action);
+  }
+  function refreshMenus() {
+    menuRefresh = menuRefresh.catch(() => {}).then(async () => {
+      for (const command of menuCommands.values()) {
+        const id = await command.id;
+        if (id != null) {
+          try {
+            if (typeof manager.unregisterMenuCommand === 'function') await manager.unregisterMenuCommand(id);
+            else if (typeof GM_unregisterMenuCommand === 'function') await GM_unregisterMenuCommand(id);
+          } catch { /* Stay may already have discarded this registration. */ }
+        }
+        command.id = typeof manager.registerMenuCommand === 'function'
+          ? manager.registerMenuCommand(command.label, command.action)
+          : GM_registerMenuCommand(command.label, command.action);
+      }
+    });
+    void menuRefresh.catch(() => {});
   }
 
   function webUrl(value, base = document.baseURI) {
@@ -1712,22 +1737,20 @@
   const language = read(languageKey).catch(() => null);
   async function start() {
     const localePreference = await language;
-    // Stay can inject the script again in a separate JavaScript context.
-    // The document element is shared by those contexts.
-    if (!location.hash.startsWith(SHELF_HASH)) {
-      const root = document.documentElement;
-      if (root.hasAttribute('data-komaglide-started')) return;
-      root.setAttribute('data-komaglide-started', '');
-    }
+    document.documentElement?.setAttribute('data-komaglide-started', '');
     setLocale(localePreference);
     registerMenu(t('openKomaGlideLibrary'), openShelf);
     registerMenu(t('novelShelf'), openNovelShelf);
-    if (location.hash.startsWith(SHELF_HASH)) displayShelf();
+    if (restoreNovelReader()) return;
+    if (location.hash.startsWith(SHELF_HASH)) {
+      document.documentElement?.removeAttribute('data-komaglide-shelf');
+      displayShelf();
+    }
     else if (!runSourceNovel()) runSource();
   }
   if (location.hash.startsWith(SHELF_HASH)) {
-    document.komaGlideShelfActive = true;
-    if (document.readyState === 'loading') {
+    if (document.readyState === 'loading' &&
+        !document.documentElement?.matches('[data-komaglide-started],[data-komaglide-shelf]')) {
       document.open();
       document.write('<!doctype html><html data-komaglide-opening><head></head><body></body></html>');
       document.close();
@@ -1742,4 +1765,13 @@
   } else {
     void start();
   }
+  // Install after document.open(), which clears document/window listeners.
+  document.addEventListener(probeEvent, event => {
+    event.preventDefault();
+    refreshMenus();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) refreshMenus(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshMenus();
+  });
 })();

@@ -193,7 +193,8 @@ input { width: 100%; accent-color: var(--accent); }
 #reader .prose p + p { margin-block-start: 1em; }
 #reader[data-mode="scroll"][data-writing="horizontal"] .prose { padding-top: calc(12px + 1em); }
 #reader[data-mode="scroll"], #reader[data-mode="scroll"][data-writing="vertical"] .prose { overscroll-behavior: contain; }
-#reader[data-mode="paged"] .prose { overflow: hidden; touch-action: pan-y pinch-zoom; }
+#reader[data-mode="paged"], #reader[data-mode="paged"] .prose { touch-action: pan-y pinch-zoom; }
+#reader[data-mode="paged"] .prose { overflow: hidden; }
 @media (max-height: 480px) {
   #reader:is([data-mode="paged"], [data-writing="vertical"]) article {
     grid-template-rows: auto minmax(0, 1fr); padding-block: 6px;
@@ -672,9 +673,53 @@ function mountNovelReader(document, window, source) {
   function clearGesture() { gesture = null; }
   function readingZoomed() { return (window.visualViewport?.scale ?? 1) > 1.01; }
   function hasSelection() { return Boolean(window.getSelection()?.toString()); }
+  function canTurnByTouch() { return !loading && current >= 0 && !readingZoomed() && !hasSelection(); }
+  function beginGesture(event, point = event) {
+    gesture = {id: point.pointerId ?? point.identifier, x: point.clientX, y: point.clientY, time: event.timeStamp,
+      chapter: chapters[current].id, paged: paged(), vertical: vertical(), moved: false,
+      inProse: prose.contains(event.target)};
+  }
+  function sameView(start) {
+    return start && start.chapter === chapters[current]?.id && start.paged === paged() && start.vertical === vertical();
+  }
   document.documentElement.addEventListener('touchstart', event => {
     if (event.touches.length > 1) clearGesture();
   }, {capture:true, passive:true});
+  // Match the comic reader's pointer-up handling across the whole reading surface.
+  // Only a short press inside the prose is also eligible for tap-to-turn.
+  reader.addEventListener('pointerdown', event => {
+    if (!paged() || event.pointerType !== 'touch') return;
+    clearGesture();
+    if (!event.isPrimary || event.button !== 0 || !canTurnByTouch() ||
+        event.target.closest('button,a,input,select,textarea,[contenteditable="true"]')) return;
+    beginGesture(event);
+  });
+  reader.addEventListener('pointermove', event => {
+    if (gesture?.paged && gesture.id === event.pointerId &&
+        Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 12) gesture.moved = true;
+  });
+  reader.addEventListener('pointercancel', event => {
+    if (gesture?.paged && gesture.id === event.pointerId) clearGesture();
+  });
+  reader.addEventListener('pointerup', event => {
+    const start = gesture;
+    if (!start?.paged || start.id !== event.pointerId) return;
+    clearGesture();
+    if (event.defaultPrevented || !sameView(start) || !canTurnByTouch()) return;
+    const dx = event.clientX - start.x, dy = event.clientY - start.y;
+    const forward = vertical() ? -1 : 1;
+    if (Math.abs(dx) >= 32 && Math.abs(dx) >= Math.abs(dy) * 1.25) {
+      step(-Math.sign(dx) * forward);
+      return;
+    }
+    if (!start.inProse || start.moved || Math.hypot(dx, dy) > 12 || event.timeStamp - start.time > 350) return;
+    const bounds = prose.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / bounds.width;
+    if (x >= 0 && x < 1 / 3) step(-forward);
+    if (x <= 1 && x > 2 / 3) step(forward);
+  });
+  reader.addEventListener('contextmenu', clearGesture);
+
   function atChapterEnd() {
     const area = scroller();
     const remaining = vertical() ? area.scrollWidth - area.clientWidth - Math.abs(area.scrollLeft) :
@@ -686,12 +731,11 @@ function mountNovelReader(document, window, source) {
     return prose.getBoundingClientRect().bottom <= bottom + 3;
   }
   reader.addEventListener('touchstart', event => {
+    if (paged()) return;
     clearGesture();
-    if (event.touches.length !== 1 || readingZoomed() || hasSelection() || loading || current < 0) return;
-    if (paged() ? !prose.contains(event.target) : event.target.closest('button,a,input,select') && !event.target.closest('#chapter-end')) return;
-    if (!paged() && (current + 1 >= chapters.length || !atChapterEnd())) return;
-    const touch = event.touches[0];
-    gesture = {id: touch.identifier, x: touch.clientX, y: touch.clientY, time: event.timeStamp, moved: false, chapter: chapters[current].id, paged: paged(), vertical: vertical()};
+    if (event.touches.length !== 1 || !canTurnByTouch() || current + 1 >= chapters.length || !atChapterEnd()) return;
+    if (event.target.closest('button,a,input,select') && !event.target.closest('#chapter-end')) return;
+    beginGesture(event, event.touches[0]);
   }, {passive:true});
   function strongEndSwipe(dx, dy, elapsed) {
     const distance = vertical() ? dx : -dy;
@@ -699,13 +743,11 @@ function mountNovelReader(document, window, source) {
     return distance >= 64 && distance > Math.abs(across) * 1.5 && distance >= elapsed * 0.3;
   }
   reader.addEventListener('touchmove', event => {
-    if (!gesture) return;
+    if (!gesture || gesture.paged) return;
     const touch = event.touches[0];
     if (!touch || event.touches.length !== 1 || touch.identifier !== gesture.id) return clearGesture();
     const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
-    if (Math.hypot(dx, dy) > 12) gesture.moved = true;
-    if (gesture.paged || gesture.chapter !== chapters[current]?.id || paged() ||
-        gesture.vertical !== vertical() || readingZoomed() || hasSelection()) return;
+    if (!sameView(gesture) || !canTurnByTouch()) return;
     const forward = vertical() ? dx : -dy;
     if (forward > Math.abs(vertical() ? dy : dx) * 1.5 && event.cancelable) event.preventDefault();
     if (strongEndSwipe(dx, dy, event.timeStamp - gesture.time) && hasNeighbor(1)) {
@@ -713,30 +755,16 @@ function mountNovelReader(document, window, source) {
       step(1);
     }
   }, {passive:false});
-  reader.addEventListener('contextmenu', clearGesture);
   reader.addEventListener('touchcancel', clearGesture, {passive:true});
   reader.addEventListener('touchend', event => {
     const start = gesture;
+    if (!start || start.paged) return;
     clearGesture();
-    if (!start || event.touches.length || start.chapter !== chapters[current]?.id || start.paged !== paged() ||
-        start.vertical !== vertical() || readingZoomed() || hasSelection()) return;
+    if (event.touches.length || !sameView(start) || !canTurnByTouch()) return;
     const touch = event.changedTouches[0];
     if (touch.identifier !== start.id) return;
     const dx = touch.clientX - start.x, dy = touch.clientY - start.y;
-    if (!paged()) {
-      if (strongEndSwipe(dx, dy, event.timeStamp - start.time)) step(1);
-      return;
-    }
-    const forward = vertical() ? -1 : 1;
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      step(-Math.sign(dx) * forward);
-      return;
-    }
-    if (start.moved || Math.hypot(dx, dy) > 12 || event.timeStamp - start.time > 350) return;
-    const bounds = prose.getBoundingClientRect();
-    const x = (touch.clientX - bounds.left) / bounds.width;
-    if (x >= 0 && x < 1 / 3) step(-forward);
-    if (x <= 1 && x > 2 / 3) step(forward);
+    if (strongEndSwipe(dx, dy, event.timeStamp - start.time)) step(1);
   }, {passive:true});
   function applySettings() {
     const root = document.documentElement;

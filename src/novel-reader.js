@@ -1,5 +1,48 @@
 const novelAdapters = [];
 let disposeSourceNovel;
+const novelResumeKey = PREFIX + 'novel-resume';
+const novelResumeAttribute = 'data-komaglide-novel';
+
+function restoreNovelReader() {
+  let saved;
+  try {
+    saved = JSON.parse(document.documentElement?.getAttribute(novelResumeAttribute) ||
+      sessionStorage.getItem(novelResumeKey));
+  } catch { return false; }
+  const adapter = novelSiteFor(location.hostname);
+  if (!saved || saved.url !== location.href || saved.siteName !== adapter?.siteName ||
+      typeof saved.workId !== 'string' || !Array.isArray(saved.chapters) || !saved.chapters.length ||
+      !saved.chapters.every(chapter => chapter && typeof chapter.id === 'string' &&
+        typeof chapter.title === 'string')) return false;
+  const related = saved.chapters.map(chapter => ({
+    key: [saved.siteName, saved.workId, chapter.id], chapterTitle: chapter.title,
+    workTitle: saved.workTitle, order: chapter.order, chapterTitleEdited: chapter.titleEdited,
+  }));
+  // The shelf cancels the host document at document-start; there may not yet
+  // be a body to hold a recovered dialog.
+  if (!document.body) {
+    const root = document.createElement('html');
+    root.append(document.createElement('head'), document.createElement('body'));
+    if (document.documentElement) document.documentElement.replaceWith(root);
+    else document.appendChild(root);
+  }
+  // The original document and its handlers may have been discarded. Closing
+  // a recovered reader reloads its original route (source page or shelf).
+  const returnUrl = webUrl(saved.returnUrl);
+  disposeSourceNovel = openShelfNovel(related[0], related, () => {
+    if (returnUrl?.origin === location.origin && returnUrl.hash.startsWith(SHELF_HASH)) {
+      history.replaceState(history.state, '', returnUrl.href);
+      document.documentElement?.removeAttribute('data-komaglide-shelf');
+      void displayShelf();
+    } else if (returnUrl && adapter.matchesHost(returnUrl.hostname) && returnUrl.href !== location.href) {
+      location.assign(returnUrl.href);
+    } else location.reload();
+  }, {
+    resume: true, closeLabel: saved.closeLabel || '返回原站', returnUrl: returnUrl?.href,
+  });
+  registerMenu('KomaGlide 小說閱讀器', () => window.focus());
+  return true;
+}
 
 function novelSiteFor(hostname) {
   return novelAdapters.find(adapter => adapter.matchesHost(hostname));
@@ -144,7 +187,8 @@ async function openSourceNovel(adapter, book, root, address, signal, pending) {
   const shelfEntry = bookUrl.origin === address.origin ? bookUrl : address;
   void write(PREFIX + 'novel-shelf-entry', shelfEntry.href).catch(() => {});
   return {
-    chapters, workTitle, siteName: adapter.siteName, initialChapter: pending?.chapters ? undefined : chapterId,
+    chapters, workId, workTitle, siteName: adapter.siteName, initialChapter: pending?.chapters ? undefined : chapterId,
+    returnUrl: pending?.sourceUrl || address.href,
     storageKey: novelStorageKey(adapter, workId), cacheFailure: t('novelCacheFailed'),
     loadChapter: novelLoader(adapter, workId, {chapterId, workTitle, root, address}, saveCatalog),
     partialCatalog: !fullCatalog,
@@ -158,18 +202,38 @@ async function openSourceNovel(adapter, book, root, address, signal, pending) {
 
 function showNovelReader(source, request, onClose) {
   const shell = new DOMParser().parseFromString(/* INSERT_NOVEL_DOCUMENT */, 'text/html');
+  let readerRoot;
+  function saveResume() {
+    const saved = JSON.stringify({url: location.href, workId: source.workId,
+      workTitle: source.workTitle, siteName: source.siteName, closeLabel: source.closeLabel,
+      returnUrl: source.returnUrl,
+      chapters: source.chapters.map(({id, title, order, titleEdited}) => ({id, title, order, titleEdited}))});
+    readerRoot?.setAttribute(novelResumeAttribute, saved);
+    try { sessionStorage.setItem(novelResumeKey, saved); } catch { /* DOM recovery still works. */ }
+  }
+  function clearResume() {
+    readerRoot?.removeAttribute(novelResumeAttribute);
+    try { sessionStorage.removeItem(novelResumeKey); } catch { /* Storage can be unavailable. */ }
+  }
+  document.addEventListener('visibilitychange', saveResume, {signal: request.signal});
+  window.addEventListener('pagehide', saveResume, {signal: request.signal});
   const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios) {
     const original = document.documentElement;
     const scroll = [window.scrollX, window.scrollY];
     const root = document.importNode(shell.documentElement, true);
+    readerRoot = root;
     root.setAttribute('data-komaglide-started', '');
-    original.replaceWith(root);
+    saveResume();
+    if (original) original.replaceWith(root);
+    else document.appendChild(root);
     function dispose() {
       if (request.signal.aborted) return;
       request.abort();
-      root.replaceWith(original);
+      clearResume();
+      if (original) root.replaceWith(original);
+      else root.remove();
       window.scrollTo(...scroll);
     }
     try {
@@ -182,6 +246,8 @@ function showNovelReader(source, request, onClose) {
     return dispose;
   }
   const overlay = document.createElement('dialog');
+  readerRoot = overlay;
+  saveResume();
   overlay.setAttribute('aria-label', 'KomaGlide 小說閱讀器');
   overlay.style.cssText = 'position:fixed;inset:0;margin:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:#fbfaf5;overflow:hidden';
   const frame = document.createElement('iframe');
@@ -193,6 +259,7 @@ function showNovelReader(source, request, onClose) {
   function dispose() {
     if (request.signal.aborted) return;
     request.abort();
+    clearResume();
     overlay.remove();
     void restoreViewport?.();
   }
@@ -215,7 +282,8 @@ function showNovelReader(source, request, onClose) {
   return dispose;
 }
 
-function openShelfNovel(chapter, related, close) {
+function openShelfNovel(chapter, related, close, {resume = false, closeLabel = t('backToLibrary'),
+  returnUrl = new URL(SHELF_HASH + 'shelf', location.href).href} = {}) {
   const [site, workId, initialChapter] = chapter.key;
   const adapter = novelSiteFor(location.hostname);
   if (!adapter || adapter.siteName !== site) throw new Error(t('invalidChapterUrl'));
@@ -227,12 +295,15 @@ function openShelfNovel(chapter, related, close) {
   }));
   return showNovelReader({
     chapters: related.map(item => ({id: item.key[2], title: item.chapterTitle, order: item.order,
+      titleEdited: Boolean(item.chapterTitleEdited),
       url: adapter.chapterUrl(workId, item.key[2], address).href})),
     workTitle: chapter.workTitle,
+    workId,
     siteName: site,
-    initialChapter,
+    initialChapter: resume ? undefined : initialChapter,
     storageKey: novelStorageKey(adapter, workId),
-    closeLabel: t('backToLibrary'),
+    closeLabel,
+    returnUrl,
     cacheFailure: t('novelCacheFailed'),
     // Cache publisher metadata when an open reader fetches a removed chapter again.
     loadChapter: novelLoader(adapter, workId),
@@ -256,7 +327,9 @@ function runSourceNovel() {
   const root = document.documentElement;
   const book = adapter?.detect(root, address);
   if (!book) return false;
+  root.querySelectorAll('[data-komaglide-novel-launch]').forEach(button => button.remove());
   const launch = document.createElement('button');
+  launch.setAttribute('data-komaglide-novel-launch', '');
   launch.type = 'button';
   launch.textContent = 'KomaGlide 小說閱讀器';
   launch.style.cssText = 'margin:8px 0 14px;padding:8px 14px;border:1px solid #305c46;border-radius:5px;color:#fff;background:#305c46;font:600 14px system-ui;cursor:pointer';
@@ -294,6 +367,10 @@ function runSourceNovel() {
   let pending = adapter.readingOrigin && book.chapterId
     ? pendingNovelLaunch(adapter, book, address).catch(() => null) : null;
   launch.onclick = async () => open(await pending);
+  registerMenu('KomaGlide 小說閱讀器', () => {
+    if (active) window.focus();
+    else void launch.onclick();
+  });
   if (pending) void pending.then(value => {
     pending = null;
     if (value) void open(value);

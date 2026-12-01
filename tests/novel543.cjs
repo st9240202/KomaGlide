@@ -168,7 +168,11 @@ async function run({direct = false, perTabStorage = false, populatedAlias = fals
     await reader.getByRole('heading', {name: titles[1], exact: true}).waitFor();
     assert.equal(new URL(page.url()).origin, mirror, 'catalog launches resume on the reading origin');
     await page.reload();
-    await launch.waitFor();
+    await reader.getByRole('heading', {name: titles[1], exact: true}).waitFor();
+    await reader.getByRole('button', {name: '返回原站'}).click();
+    await page.waitForURL(main + catalog);
+    await launch.click();
+    await reader.getByRole('heading', {name: titles[1], exact: true}).waitFor();
     const beforeOffline = requests.length;
     await context.setOffline(true);
     await page.evaluate(() => window.commands.get('小說書庫')());

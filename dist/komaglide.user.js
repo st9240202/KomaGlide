@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.47
+// @version      0.7.49
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -23,6 +23,8 @@
 // @grant        GM.openInTab
 // @grant        GM_registerMenuCommand
 // @grant        GM.registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM.unregisterMenuCommand
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      imgs.xkcd.com
@@ -39,8 +41,12 @@
 (() => {
   'use strict';
 
-  if (window.top !== window.self || document.komaGlideShelfActive ||
-      document.documentElement?.matches('[data-komaglide-opening],[data-komaglide-shelf]')) return;
+  if (window.top !== window.self) return;
+
+  // DOM markers can outlive Stay's JavaScript context. Ask the running
+  // instance to acknowledge before deciding this is a duplicate injection.
+  const probeEvent = 'komaglide:probe';
+  if (!document.dispatchEvent(new Event(probeEvent, {cancelable: true}))) return;
 
   const PREFIX = 'kg1.';
   const SHELF_HASH = '#komaglide/';
@@ -52,9 +58,30 @@
   const write = async (key, value) => typeof manager.setValue === 'function'
     ? manager.setValue(key, value) : GM_setValue(key, value);
 
+  const menuCommands = new Map();
+  let menuRefresh = Promise.resolve();
   function registerMenu(label, action) {
-    if (typeof manager.registerMenuCommand === 'function') return manager.registerMenuCommand(label, action);
-    return GM_registerMenuCommand(label, action);
+    const command = {label, action};
+    menuCommands.set(label, command);
+    command.id = typeof manager.registerMenuCommand === 'function'
+      ? manager.registerMenuCommand(label, action) : GM_registerMenuCommand(label, action);
+  }
+  function refreshMenus() {
+    menuRefresh = menuRefresh.catch(() => {}).then(async () => {
+      for (const command of menuCommands.values()) {
+        const id = await command.id;
+        if (id != null) {
+          try {
+            if (typeof manager.unregisterMenuCommand === 'function') await manager.unregisterMenuCommand(id);
+            else if (typeof GM_unregisterMenuCommand === 'function') await GM_unregisterMenuCommand(id);
+          } catch { /* Stay may already have discarded this registration. */ }
+        }
+        command.id = typeof manager.registerMenuCommand === 'function'
+          ? manager.registerMenuCommand(command.label, command.action)
+          : GM_registerMenuCommand(command.label, command.action);
+      }
+    });
+    void menuRefresh.catch(() => {});
   }
 
   function webUrl(value, base = document.baseURI) {
@@ -1811,7 +1838,8 @@ function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, 
             item.key[0] === key[0] && item.key[1] === key[1]).sort(chaptersInOrder);
           if (!related.some(item => item.key[2] === key[2])) throw new Error(t('chapterRemoved'));
           $('reader').hidden = true;
-          disposeNovel = openNovel(chapter, related, () => { location.hash = shelfHash; });
+          disposeNovel = openNovel(chapter, related, () => { location.hash = shelfHash; },
+            {returnUrl: new URL(shelfHash, location.href).href});
           document.title = chapter.chapterTitle + ' · KomaGlide';
           return;
         }
@@ -3142,9 +3170,53 @@ siteAdapters.push(function detectGeneric(root, address) {
   function clearGesture() { gesture = null; }
   function readingZoomed() { return (window.visualViewport?.scale ?? 1) > 1.01; }
   function hasSelection() { return Boolean(window.getSelection()?.toString()); }
+  function canTurnByTouch() { return !loading && current >= 0 && !readingZoomed() && !hasSelection(); }
+  function beginGesture(event, point = event) {
+    gesture = {id: point.pointerId ?? point.identifier, x: point.clientX, y: point.clientY, time: event.timeStamp,
+      chapter: chapters[current].id, paged: paged(), vertical: vertical(), moved: false,
+      inProse: prose.contains(event.target)};
+  }
+  function sameView(start) {
+    return start && start.chapter === chapters[current]?.id && start.paged === paged() && start.vertical === vertical();
+  }
   document.documentElement.addEventListener('touchstart', event => {
     if (event.touches.length > 1) clearGesture();
   }, {capture:true, passive:true});
+  // Match the comic reader's pointer-up handling across the whole reading surface.
+  // Only a short press inside the prose is also eligible for tap-to-turn.
+  reader.addEventListener('pointerdown', event => {
+    if (!paged() || event.pointerType !== 'touch') return;
+    clearGesture();
+    if (!event.isPrimary || event.button !== 0 || !canTurnByTouch() ||
+        event.target.closest('button,a,input,select,textarea,[contenteditable="true"]')) return;
+    beginGesture(event);
+  });
+  reader.addEventListener('pointermove', event => {
+    if (gesture?.paged && gesture.id === event.pointerId &&
+        Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 12) gesture.moved = true;
+  });
+  reader.addEventListener('pointercancel', event => {
+    if (gesture?.paged && gesture.id === event.pointerId) clearGesture();
+  });
+  reader.addEventListener('pointerup', event => {
+    const start = gesture;
+    if (!start?.paged || start.id !== event.pointerId) return;
+    clearGesture();
+    if (event.defaultPrevented || !sameView(start) || !canTurnByTouch()) return;
+    const dx = event.clientX - start.x, dy = event.clientY - start.y;
+    const forward = vertical() ? -1 : 1;
+    if (Math.abs(dx) >= 32 && Math.abs(dx) >= Math.abs(dy) * 1.25) {
+      step(-Math.sign(dx) * forward);
+      return;
+    }
+    if (!start.inProse || start.moved || Math.hypot(dx, dy) > 12 || event.timeStamp - start.time > 350) return;
+    const bounds = prose.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / bounds.width;
+    if (x >= 0 && x < 1 / 3) step(-forward);
+    if (x <= 1 && x > 2 / 3) step(forward);
+  });
+  reader.addEventListener('contextmenu', clearGesture);
+
   function atChapterEnd() {
     const area = scroller();
     const remaining = vertical() ? area.scrollWidth - area.clientWidth - Math.abs(area.scrollLeft) :
@@ -3156,12 +3228,11 @@ siteAdapters.push(function detectGeneric(root, address) {
     return prose.getBoundingClientRect().bottom <= bottom + 3;
   }
   reader.addEventListener('touchstart', event => {
+    if (paged()) return;
     clearGesture();
-    if (event.touches.length !== 1 || readingZoomed() || hasSelection() || loading || current < 0) return;
-    if (paged() ? !prose.contains(event.target) : event.target.closest('button,a,input,select') && !event.target.closest('#chapter-end')) return;
-    if (!paged() && (current + 1 >= chapters.length || !atChapterEnd())) return;
-    const touch = event.touches[0];
-    gesture = {id: touch.identifier, x: touch.clientX, y: touch.clientY, time: event.timeStamp, moved: false, chapter: chapters[current].id, paged: paged(), vertical: vertical()};
+    if (event.touches.length !== 1 || !canTurnByTouch() || current + 1 >= chapters.length || !atChapterEnd()) return;
+    if (event.target.closest('button,a,input,select') && !event.target.closest('#chapter-end')) return;
+    beginGesture(event, event.touches[0]);
   }, {passive:true});
   function strongEndSwipe(dx, dy, elapsed) {
     const distance = vertical() ? dx : -dy;
@@ -3169,13 +3240,11 @@ siteAdapters.push(function detectGeneric(root, address) {
     return distance >= 64 && distance > Math.abs(across) * 1.5 && distance >= elapsed * 0.3;
   }
   reader.addEventListener('touchmove', event => {
-    if (!gesture) return;
+    if (!gesture || gesture.paged) return;
     const touch = event.touches[0];
     if (!touch || event.touches.length !== 1 || touch.identifier !== gesture.id) return clearGesture();
     const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
-    if (Math.hypot(dx, dy) > 12) gesture.moved = true;
-    if (gesture.paged || gesture.chapter !== chapters[current]?.id || paged() ||
-        gesture.vertical !== vertical() || readingZoomed() || hasSelection()) return;
+    if (!sameView(gesture) || !canTurnByTouch()) return;
     const forward = vertical() ? dx : -dy;
     if (forward > Math.abs(vertical() ? dy : dx) * 1.5 && event.cancelable) event.preventDefault();
     if (strongEndSwipe(dx, dy, event.timeStamp - gesture.time) && hasNeighbor(1)) {
@@ -3183,30 +3252,16 @@ siteAdapters.push(function detectGeneric(root, address) {
       step(1);
     }
   }, {passive:false});
-  reader.addEventListener('contextmenu', clearGesture);
   reader.addEventListener('touchcancel', clearGesture, {passive:true});
   reader.addEventListener('touchend', event => {
     const start = gesture;
+    if (!start || start.paged) return;
     clearGesture();
-    if (!start || event.touches.length || start.chapter !== chapters[current]?.id || start.paged !== paged() ||
-        start.vertical !== vertical() || readingZoomed() || hasSelection()) return;
+    if (event.touches.length || !sameView(start) || !canTurnByTouch()) return;
     const touch = event.changedTouches[0];
     if (touch.identifier !== start.id) return;
     const dx = touch.clientX - start.x, dy = touch.clientY - start.y;
-    if (!paged()) {
-      if (strongEndSwipe(dx, dy, event.timeStamp - start.time)) step(1);
-      return;
-    }
-    const forward = vertical() ? -1 : 1;
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      step(-Math.sign(dx) * forward);
-      return;
-    }
-    if (start.moved || Math.hypot(dx, dy) > 12 || event.timeStamp - start.time > 350) return;
-    const bounds = prose.getBoundingClientRect();
-    const x = (touch.clientX - bounds.left) / bounds.width;
-    if (x >= 0 && x < 1 / 3) step(-forward);
-    if (x <= 1 && x > 2 / 3) step(forward);
+    if (strongEndSwipe(dx, dy, event.timeStamp - start.time)) step(1);
   }, {passive:true});
   function applySettings() {
     const root = document.documentElement;
@@ -3315,6 +3370,49 @@ siteAdapters.push(function detectGeneric(root, address) {
 
 const novelAdapters = [];
 let disposeSourceNovel;
+const novelResumeKey = PREFIX + 'novel-resume';
+const novelResumeAttribute = 'data-komaglide-novel';
+
+function restoreNovelReader() {
+  let saved;
+  try {
+    saved = JSON.parse(document.documentElement?.getAttribute(novelResumeAttribute) ||
+      sessionStorage.getItem(novelResumeKey));
+  } catch { return false; }
+  const adapter = novelSiteFor(location.hostname);
+  if (!saved || saved.url !== location.href || saved.siteName !== adapter?.siteName ||
+      typeof saved.workId !== 'string' || !Array.isArray(saved.chapters) || !saved.chapters.length ||
+      !saved.chapters.every(chapter => chapter && typeof chapter.id === 'string' &&
+        typeof chapter.title === 'string')) return false;
+  const related = saved.chapters.map(chapter => ({
+    key: [saved.siteName, saved.workId, chapter.id], chapterTitle: chapter.title,
+    workTitle: saved.workTitle, order: chapter.order, chapterTitleEdited: chapter.titleEdited,
+  }));
+  // The shelf cancels the host document at document-start; there may not yet
+  // be a body to hold a recovered dialog.
+  if (!document.body) {
+    const root = document.createElement('html');
+    root.append(document.createElement('head'), document.createElement('body'));
+    if (document.documentElement) document.documentElement.replaceWith(root);
+    else document.appendChild(root);
+  }
+  // The original document and its handlers may have been discarded. Closing
+  // a recovered reader reloads its original route (source page or shelf).
+  const returnUrl = webUrl(saved.returnUrl);
+  disposeSourceNovel = openShelfNovel(related[0], related, () => {
+    if (returnUrl?.origin === location.origin && returnUrl.hash.startsWith(SHELF_HASH)) {
+      history.replaceState(history.state, '', returnUrl.href);
+      document.documentElement?.removeAttribute('data-komaglide-shelf');
+      void displayShelf();
+    } else if (returnUrl && adapter.matchesHost(returnUrl.hostname) && returnUrl.href !== location.href) {
+      location.assign(returnUrl.href);
+    } else location.reload();
+  }, {
+    resume: true, closeLabel: saved.closeLabel || '返回原站', returnUrl: returnUrl?.href,
+  });
+  registerMenu('KomaGlide 小說閱讀器', () => window.focus());
+  return true;
+}
 
 function novelSiteFor(hostname) {
   return novelAdapters.find(adapter => adapter.matchesHost(hostname));
@@ -3459,7 +3557,8 @@ async function openSourceNovel(adapter, book, root, address, signal, pending) {
   const shelfEntry = bookUrl.origin === address.origin ? bookUrl : address;
   void write(PREFIX + 'novel-shelf-entry', shelfEntry.href).catch(() => {});
   return {
-    chapters, workTitle, siteName: adapter.siteName, initialChapter: pending?.chapters ? undefined : chapterId,
+    chapters, workId, workTitle, siteName: adapter.siteName, initialChapter: pending?.chapters ? undefined : chapterId,
+    returnUrl: pending?.sourceUrl || address.href,
     storageKey: novelStorageKey(adapter, workId), cacheFailure: t('novelCacheFailed'),
     loadChapter: novelLoader(adapter, workId, {chapterId, workTitle, root, address}, saveCatalog),
     partialCatalog: !fullCatalog,
@@ -3472,19 +3571,39 @@ async function openSourceNovel(adapter, book, root, address, signal, pending) {
 }
 
 function showNovelReader(source, request, onClose) {
-  const shell = new DOMParser().parseFromString("<!doctype html>\n<html lang=\"zh-Hant\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>潮汐郵局 · KomaGlide 小說閱讀器</title>\n<style>\n:root {\n  --serif: \"Songti TC\", \"Noto Serif TC\", \"PMingLiU\", serif;\n  --size: 20px; --leading: 1.95;\n  font-family: \"DM Sans\", \"PingFang TC\", \"Microsoft JhengHei\", sans-serif;\n}\n:root, [data-theme=\"paper\"] {\n  color-scheme: light;\n  --paper: #fbfaf5; --side: #f0f0e7; --ink: #252f2a; --muted: #58665c;\n  --line: #d3d7ca; --accent: #345d49; --wash: #dfe8d9; --stamp: #9a4837;\n}\n[data-theme=\"sepia\"] {\n  color-scheme: light; --paper: #f3e5cb; --side: #eaddc2; --ink: #483522; --muted: #70573e;\n  --line: #cdbca0; --accent: #77512f; --wash: #e8d6b9; --stamp: #86452f;\n}\n[data-theme=\"sage\"] {\n  color-scheme: light; --paper: #e4eddd; --side: #d9e4d2; --ink: #263a2b; --muted: #4e624f;\n  --line: #b6c8b3; --accent: #345c42; --wash: #cfdfc8; --stamp: #725038;\n}\n[data-theme=\"night\"] {\n  color-scheme: dark; --paper: #1c2421; --side: #202b25; --ink: #e6e8dd; --muted: #b0bcaf;\n  --line: #415046; --accent: #b2cdb6; --wash: #324639; --stamp: #ebaa91;\n}\n[data-theme=\"navy\"] {\n  color-scheme: dark; --paper: #172236; --side: #1c293e; --ink: #dce3f1; --muted: #adbbcf;\n  --line: #3b4e6a; --accent: #acc8ec; --wash: #2d4059; --stamp: #e9b599;\n}\n[data-theme=\"black\"] {\n  color-scheme: dark; --paper: #000000; --side: #101010; --ink: #dbdbdb; --muted: #a8a8a8;\n  --line: #424242; --accent: #d3d3d3; --wash: #292929; --stamp: #c9b7a3;\n}\n* { box-sizing: border-box; }\nbody { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--paper); color: var(--ink); }\nbutton, select, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; border: 0; background: transparent; }\nbutton:disabled { opacity: .35; cursor: default; }\nbutton:hover:enabled { background: var(--wash); }\n:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }\nheader, footer { padding-inline: clamp(12px, 2.5vw, 40px); }\nheader { display: flex; align-items: center; gap: 14px; min-height: 56px; border-bottom: 1px solid var(--line); }\n.header-work { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font: 600 15px var(--serif); }\nheader .brand { padding-right: 14px; border-right: 1px solid var(--line); }\n#reader-close { color: var(--muted); white-space: nowrap; }\n#sidebar-toggle { color: var(--accent); background: var(--wash); }\n.brand { font: 750 21px/1 \"DM Sans\", system-ui, sans-serif; letter-spacing: -1px; }\n.brandmark { display: inline-grid; grid-template-columns: repeat(2, 7px); gap: 3px; transform: skewY(-12deg); margin-right: 9px; vertical-align: -1px; }\n.brandmark::before,.brandmark::after { content: \"\"; height: 16px; border-radius: 1px; background: var(--accent); }\n.brandmark::after { height: 13px; }\n.tool { min-height: 44px; padding: 6px 12px; border-radius: 6px; font-size: 14px; }\n.tool b { font: 600 18px Georgia, serif; margin-right: 6px; }\n#contents-open { display: none; }\n.layout { min-height: 0; display: grid; grid-template-columns: clamp(232px, 24vw, 316px) minmax(0, 1fr); }\n.layout[data-sidebar-collapsed] { grid-template-columns: minmax(0, 1fr); }\naside { padding: clamp(22px, 3vw, 42px); overflow: auto; background: var(--side); border-right: 1px solid var(--line); }\n.cover { position: relative; isolation: isolate; overflow: hidden; background: #365847; color: #faf4db; padding: 19px 21px; width: 100%; max-width: 242px; min-height: 144px; border-left: 6px double #a9b09a; }\n.cover::after { content: \"\"; position: absolute; z-index: -1; width: 230%; height: 235%; left: -23%; top: 40%; background: repeating-radial-gradient(ellipse, transparent 0 6px, #b4c4a261 7px 8px, transparent 9px 14px); transform: rotate(-16deg); }\n.cover small { font: 10px ui-monospace, monospace; letter-spacing: 2px; }\n.cover strong { display: block; font: 600 29px/1.6 var(--serif); letter-spacing: .12em; }\n.contents-title { display: flex; align-items: baseline; justify-content: space-between; margin: 34px 0 12px; }\n.contents-title h2 { margin: 0; font-size: 15px; }\n.contents-title small,.chapter-num { color: var(--muted); font: 12px ui-monospace, monospace; }\n.chapter-link { display: flex; align-items: baseline; width: 100%; text-align: left; gap: 14px; padding: 14px 10px; border-radius: 4px; font-size: 15px; }\n.chapter-link[hidden] { display: none; }\n.chapter-num { flex: none; font-variant-numeric: tabular-nums; }\n.chapter-name { min-width: 0; overflow-wrap: anywhere; }\n.chapter-link[aria-current] { color: var(--accent); background: var(--wash); font-weight: 700; box-shadow: inset 2px 0 var(--accent); }\nmain { overflow: auto; scrollbar-gutter: stable; }\narticle { margin: auto; max-width: 43rem; padding: clamp(34px, 5.5vw, 80px) clamp(22px, 3.5vw, 50px) 64px; box-sizing: content-box; }\n.chapter-label { display: flex; align-items: center; gap: 11px; color: var(--stamp); font-size: 13px; letter-spacing: .12em; }\n.chapter-label::before { content: \"\"; width: 29px; border-top: 1px solid; }\nh1 { font: 700 clamp(32px, 4vw, 54px)/1.35 var(--serif); letter-spacing: .045em; margin: 14px 0 8px; }\n.meta { font-size: 13px; color: var(--muted); margin: 0 0 29px; }\n.prose { border-top: 1px solid var(--line); padding-top: 12px; font: var(--size)/var(--leading) var(--serif); letter-spacing: .035em; overflow-wrap: anywhere; }\n.prose p { margin: 1em 0 0; }\n#chapter-end { margin: 38px 0 0; border-top: 1px solid var(--line); padding-top: 18px; text-align: right; }\n#chapter-end button,.step { padding: 8px 12px; border-radius: 6px; min-height: 44px; }\nfooter {\n  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;\n  padding-block: 4px max(4px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line);\n  background: var(--paper); font-size: 14px;\n}\n#contents-open { grid-column: 1; justify-self: start; }\n#steps { grid-column: 2; display: flex; gap: 10px; align-items: center; }\n#steps.reverse { flex-direction: row-reverse; }\n#settings-open { grid-column: 3; justify-self: end; }\n.step { color: var(--accent); background: var(--wash); white-space: nowrap; font-weight: 600; }\n.step:hover:enabled { box-shadow: inset 0 0 0 1px var(--accent); }\n.progress { min-width: 100px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }\n#progress-label { margin-right: 5px; font-size: 12px; }\nprogress { display: block; width: 100%; height: 3px; margin-top: 3px; accent-color: var(--accent); }\ndialog { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; width: min(360px, calc(100% - 28px)); padding: 22px; box-shadow: 0 16px 60px #14251b25; }\ndialog::backdrop { background: #18241d45; }\n.dialog-head { display: flex; align-items: center; justify-content: space-between; }\n.dialog-head h2 { margin: 0; font-size: 20px; }\n.dialog-head button { font-size: 22px; width: 44px; height: 44px; }\n#contents[open] {\n  position: fixed; inset: 0; margin: 0; width: 100%; height: 100%; max-width: none; max-height: none;\n  height: 100dvh; border: 0; border-radius: 0; padding: 0;\n  display: flex; flex-direction: column; overflow: hidden;\n}\n.contents-controls {\n  flex: none; border-bottom: 1px solid var(--line);\n  padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 6px max(16px, env(safe-area-inset-left));\n}\n.contents-controls .dialog-head { gap: 8px; margin-bottom: 8px; }\n.contents-controls h2 {\n  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;\n  overflow: hidden; overflow-wrap: anywhere; font-size: 17px; line-height: 1.35;\n}\n.contents-controls .dialog-head button { flex: none; }\n.chapter-search {\n  min-height: 44px; padding: 7px 10px; border: 1px solid var(--muted); border-radius: 5px;\n  background: var(--paper); font-size: 16px;\n}\n.contents-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.contents-actions p { color: var(--muted); font-size: 13px; margin: 0; }\n#locate-chapter { min-height: 44px; padding: 8px; border-radius: 5px; font-size: 14px; }\n#mobile-toc {\n  flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;\n  padding: 6px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));\n}\n#mobile-toc .chapter-link { min-height: 48px; line-height: 1.45; }\n#mobile-toc .chapter-link:focus-visible { outline-offset: -2px; }\n.setting { margin-top: 18px; display: grid; gap: 8px; font-size: 14px; }\n.palettes { margin: 18px 0 0; padding: 0; border: 0; }\n.palettes legend { padding: 0; font-size: 14px; }\n.palette-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }\n.palette-group { margin: 10px 0 5px; color: var(--muted); font-size: 12px; }\n.palette-row label {\n  display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 44px;\n  background: var(--paper); color: var(--ink); border: 1px solid var(--muted); border-radius: 5px;\n  cursor: pointer; font: 600 14px var(--serif);\n}\n.palette-row input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }\n.palette-row label:has(:checked) { box-shadow: inset 0 0 0 1px var(--ink); }\n#settings { max-height: calc(100dvh - 28px); overflow-y: auto; }\n.gesture-hint { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }\n.setting label { display: flex; justify-content: space-between; }\nselect { width: 100%; padding: 8px; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; }\ninput { width: 100%; accent-color: var(--accent); }\n@media (max-width: 760px), (max-height: 540px) and (pointer: coarse) {\n  .layout { grid-template-columns: 1fr; }\n  aside,#sidebar-toggle { display: none; }\n  header { min-height: 46px; gap: 8px; padding-inline: 12px; }\n  header .brand { font-size: 16px; padding-right: 9px; }\n  #reader-close { font-size: 13px; padding-inline: 4px; }\n  #contents-open { display: block; }\n  #contents-open,#settings-open { padding-inline: 6px; min-width: 44px; }\n  #settings-open b { display: none; }\n  article { padding: 32px 22px 40px; }\n  main { scrollbar-gutter: auto; }\n  footer { gap: 2px; padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right)); }\n  #steps { gap: 4px; }\n  .step { padding-inline: 8px; }\n  .progress { min-width: 42px; font-size: 12px; }\n  #progress-label { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }\n}\n@media(max-width: 350px) {\n  .step { padding-inline: 5px; }\n  #settings-open, #contents-open { font-size: 13px; }\n}\n\n/* In a paged or vertical layout the text area has two definite dimensions. */\n#reader { min-width: 0; min-height: 0; }\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) {\n  scrollbar-gutter: auto; overflow: hidden;\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) article {\n  box-sizing: border-box; height: 100%; max-width: 53rem;\n  display: grid; grid-template-rows: auto auto auto minmax(0, 1fr);\n  padding: clamp(12px, 3vh, 32px) clamp(18px, 4vw, 52px);\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) article:has(#chapter-status:not([hidden])) { grid-template-rows: auto auto auto auto minmax(0, 1fr); }\n#chapter-status { margin: 0 0 8px; color: var(--muted); font-size: 14px; }\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) h1 {\n  margin: 5px 0; font-size: clamp(23px, 3vw, 36px);\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) .meta {\n  margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line);\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) .prose {\n  min-width: 0; min-height: 0; overflow: auto; padding: 0; border: 0; overflow-anchor: none;\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) #chapter-end { display: none; }\n#reader[data-writing=\"vertical\"] .prose { writing-mode: vertical-rl; text-orientation: mixed; }\n#reader .prose p { margin: 0; }\n#reader .prose p + p { margin-block-start: 1em; }\n#reader[data-mode=\"scroll\"][data-writing=\"horizontal\"] .prose { padding-top: calc(12px + 1em); }\n#reader[data-mode=\"scroll\"], #reader[data-mode=\"scroll\"][data-writing=\"vertical\"] .prose { overscroll-behavior: contain; }\n#reader[data-mode=\"paged\"] .prose { overflow: hidden; touch-action: pan-y pinch-zoom; }\n@media (max-height: 480px) {\n  #reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) article {\n    grid-template-rows: auto minmax(0, 1fr); padding-block: 6px;\n  }\n  #reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) :is(.meta, .chapter-label) { display: none; }\n}\nhtml.native-scroll body { height: auto; min-height: 100dvh; display: block; }\n.native-scroll header { position: sticky; top: 0; z-index: 1; background: var(--paper); }\n.native-scroll #reader { overflow: visible; padding-bottom: 56px; }\n.native-scroll footer { position: fixed; inset: auto 0 0; z-index: 1; }\n.native-scroll aside { align-self: start; position: sticky; top: 56px; max-height: calc(100dvh - 112px); }\n</style>\n</head>\n<body>\n<header>\n  <button type=\"button\" id=\"sidebar-toggle\" class=\"tool\" aria-controls=\"chapter-sidebar\" aria-expanded=\"true\">收合章節欄</button>\n  <span class=\"brand\"><i class=\"brandmark\" aria-hidden=\"true\"></i>KomaGlide</span>\n  <span class=\"header-work\" id=\"header-work\"></span>\n  <button id=\"reader-close\" class=\"tool\" hidden>返回原站</button>\n</header>\n<div class=\"layout\" id=\"reader-layout\">\n  <aside id=\"chapter-sidebar\" aria-label=\"作品與目錄\">\n    <div class=\"cover\"><small id=\"work-source\"></small><strong id=\"work-title\">潮汐郵局</strong></div>\n    <div class=\"contents-title\"><h2>章節目錄</h2><small id=\"chapter-count\"></small></div>\n    <nav id=\"toc\" aria-label=\"章節目錄\"></nav>\n  </aside>\n  <main id=\"reader\" tabindex=\"0\" aria-labelledby=\"chapter-title\">\n    <article>\n      <div class=\"chapter-label\" id=\"number\"></div><h1 id=\"chapter-title\" tabindex=\"-1\"></h1>\n      <p class=\"meta\" id=\"meta\"></p><p id=\"chapter-status\" role=\"status\" hidden></p><div class=\"prose\" id=\"prose\"></div>\n      <div id=\"chapter-end\"></div>\n    </article>\n  </main>\n</div>\n<footer>\n  <button id=\"contents-open\" class=\"tool\" aria-haspopup=\"dialog\">目錄</button>\n  <nav id=\"steps\" aria-label=\"閱讀導覽\">\n    <button class=\"step\" id=\"previous\">上一章</button>\n    <div class=\"progress\"><span id=\"progress-label\">本章進度</span><span id=\"percent\">0%</span><progress id=\"bar\" max=\"100\" value=\"0\" aria-label=\"本章進度\"></progress></div>\n    <button class=\"step\" id=\"next\">下一章</button>\n  </nav>\n  <button id=\"settings-open\" class=\"tool\" aria-haspopup=\"dialog\"><b aria-hidden=\"true\">Aa</b>閱讀設定</button>\n</footer>\n<dialog id=\"contents\" aria-labelledby=\"contents-title\">\n  <div class=\"contents-controls\">\n    <div class=\"dialog-head\"><h2 id=\"contents-title\">章節目錄</h2><button id=\"contents-close\" aria-label=\"關閉目錄\" autofocus>×</button></div>\n    <input class=\"chapter-search\" id=\"chapter-search\" type=\"search\" aria-label=\"搜尋章名或章節序號\"\n      placeholder=\"搜尋章名或章節序號\" enterkeyhint=\"search\" autocomplete=\"off\">\n    <div class=\"contents-actions\">\n      <p id=\"chapter-results\" role=\"status\" aria-atomic=\"true\"></p>\n      <button id=\"locate-chapter\">目前章節</button>\n    </div>\n  </div>\n  <nav id=\"mobile-toc\" aria-label=\"章節清單\"></nav>\n</dialog>\n<dialog id=\"settings\" aria-labelledby=\"settings-title\">\n  <div class=\"dialog-head\"><h2 id=\"settings-title\">閱讀設定</h2><button aria-label=\"關閉設定\">×</button></div>\n  <div class=\"setting\"><label for=\"mode\">閱讀模式</label><select id=\"mode\" aria-describedby=\"gesture-hint\"><option value=\"scroll\">連續捲動</option><option value=\"paged\">逐頁翻閱</option></select><p class=\"gesture-hint\" id=\"gesture-hint\" hidden></p></div>\n  <div class=\"setting\"><label for=\"writing\">文字排列</label><select id=\"writing\"><option value=\"horizontal\">橫排（左起）</option><option value=\"vertical\">直排（右起）</option></select></div>\n  <div class=\"setting\"><label for=\"size\">字級<output id=\"size-output\" for=\"size\"></output></label><input type=\"range\" id=\"size\" min=\"16\" max=\"30\" step=\"1\" value=\"20\"></div>\n  <div class=\"setting\"><label for=\"leading\">行距</label><select id=\"leading\"><option value=\"1.65\">緊湊</option><option value=\"1.95\" selected>標準</option><option value=\"2.25\">寬鬆</option></select></div>\n  <fieldset class=\"palettes\"><legend>閱讀配色</legend>\n    <p class=\"palette-group\" id=\"light-label\">淺色</p>\n    <div class=\"palette-row\" role=\"group\" aria-labelledby=\"light-label\">\n      <label data-theme=\"paper\"><input type=\"radio\" name=\"theme\" value=\"paper\" checked>紙白</label>\n      <label data-theme=\"sepia\"><input type=\"radio\" name=\"theme\" value=\"sepia\">暖茶</label>\n      <label data-theme=\"sage\"><input type=\"radio\" name=\"theme\" value=\"sage\">鼠尾草</label>\n    </div>\n    <p class=\"palette-group\" id=\"dark-label\">深色</p>\n    <div class=\"palette-row\" role=\"group\" aria-labelledby=\"dark-label\">\n      <label data-theme=\"night\"><input type=\"radio\" name=\"theme\" value=\"night\">墨綠</label>\n      <label data-theme=\"navy\"><input type=\"radio\" name=\"theme\" value=\"navy\">午夜藍</label>\n      <label data-theme=\"black\"><input type=\"radio\" name=\"theme\" value=\"black\">純黑</label>\n    </div>\n  </fieldset>\n</dialog>\n\n\n</body>\n</html>\n", 'text/html');
+  const shell = new DOMParser().parseFromString("<!doctype html>\n<html lang=\"zh-Hant\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>潮汐郵局 · KomaGlide 小說閱讀器</title>\n<style>\n:root {\n  --serif: \"Songti TC\", \"Noto Serif TC\", \"PMingLiU\", serif;\n  --size: 20px; --leading: 1.95;\n  font-family: \"DM Sans\", \"PingFang TC\", \"Microsoft JhengHei\", sans-serif;\n}\n:root, [data-theme=\"paper\"] {\n  color-scheme: light;\n  --paper: #fbfaf5; --side: #f0f0e7; --ink: #252f2a; --muted: #58665c;\n  --line: #d3d7ca; --accent: #345d49; --wash: #dfe8d9; --stamp: #9a4837;\n}\n[data-theme=\"sepia\"] {\n  color-scheme: light; --paper: #f3e5cb; --side: #eaddc2; --ink: #483522; --muted: #70573e;\n  --line: #cdbca0; --accent: #77512f; --wash: #e8d6b9; --stamp: #86452f;\n}\n[data-theme=\"sage\"] {\n  color-scheme: light; --paper: #e4eddd; --side: #d9e4d2; --ink: #263a2b; --muted: #4e624f;\n  --line: #b6c8b3; --accent: #345c42; --wash: #cfdfc8; --stamp: #725038;\n}\n[data-theme=\"night\"] {\n  color-scheme: dark; --paper: #1c2421; --side: #202b25; --ink: #e6e8dd; --muted: #b0bcaf;\n  --line: #415046; --accent: #b2cdb6; --wash: #324639; --stamp: #ebaa91;\n}\n[data-theme=\"navy\"] {\n  color-scheme: dark; --paper: #172236; --side: #1c293e; --ink: #dce3f1; --muted: #adbbcf;\n  --line: #3b4e6a; --accent: #acc8ec; --wash: #2d4059; --stamp: #e9b599;\n}\n[data-theme=\"black\"] {\n  color-scheme: dark; --paper: #000000; --side: #101010; --ink: #dbdbdb; --muted: #a8a8a8;\n  --line: #424242; --accent: #d3d3d3; --wash: #292929; --stamp: #c9b7a3;\n}\n* { box-sizing: border-box; }\nbody { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--paper); color: var(--ink); }\nbutton, select, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; border: 0; background: transparent; }\nbutton:disabled { opacity: .35; cursor: default; }\nbutton:hover:enabled { background: var(--wash); }\n:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }\nheader, footer { padding-inline: clamp(12px, 2.5vw, 40px); }\nheader { display: flex; align-items: center; gap: 14px; min-height: 56px; border-bottom: 1px solid var(--line); }\n.header-work { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font: 600 15px var(--serif); }\nheader .brand { padding-right: 14px; border-right: 1px solid var(--line); }\n#reader-close { color: var(--muted); white-space: nowrap; }\n#sidebar-toggle { color: var(--accent); background: var(--wash); }\n.brand { font: 750 21px/1 \"DM Sans\", system-ui, sans-serif; letter-spacing: -1px; }\n.brandmark { display: inline-grid; grid-template-columns: repeat(2, 7px); gap: 3px; transform: skewY(-12deg); margin-right: 9px; vertical-align: -1px; }\n.brandmark::before,.brandmark::after { content: \"\"; height: 16px; border-radius: 1px; background: var(--accent); }\n.brandmark::after { height: 13px; }\n.tool { min-height: 44px; padding: 6px 12px; border-radius: 6px; font-size: 14px; }\n.tool b { font: 600 18px Georgia, serif; margin-right: 6px; }\n#contents-open { display: none; }\n.layout { min-height: 0; display: grid; grid-template-columns: clamp(232px, 24vw, 316px) minmax(0, 1fr); }\n.layout[data-sidebar-collapsed] { grid-template-columns: minmax(0, 1fr); }\naside { padding: clamp(22px, 3vw, 42px); overflow: auto; background: var(--side); border-right: 1px solid var(--line); }\n.cover { position: relative; isolation: isolate; overflow: hidden; background: #365847; color: #faf4db; padding: 19px 21px; width: 100%; max-width: 242px; min-height: 144px; border-left: 6px double #a9b09a; }\n.cover::after { content: \"\"; position: absolute; z-index: -1; width: 230%; height: 235%; left: -23%; top: 40%; background: repeating-radial-gradient(ellipse, transparent 0 6px, #b4c4a261 7px 8px, transparent 9px 14px); transform: rotate(-16deg); }\n.cover small { font: 10px ui-monospace, monospace; letter-spacing: 2px; }\n.cover strong { display: block; font: 600 29px/1.6 var(--serif); letter-spacing: .12em; }\n.contents-title { display: flex; align-items: baseline; justify-content: space-between; margin: 34px 0 12px; }\n.contents-title h2 { margin: 0; font-size: 15px; }\n.contents-title small,.chapter-num { color: var(--muted); font: 12px ui-monospace, monospace; }\n.chapter-link { display: flex; align-items: baseline; width: 100%; text-align: left; gap: 14px; padding: 14px 10px; border-radius: 4px; font-size: 15px; }\n.chapter-link[hidden] { display: none; }\n.chapter-num { flex: none; font-variant-numeric: tabular-nums; }\n.chapter-name { min-width: 0; overflow-wrap: anywhere; }\n.chapter-link[aria-current] { color: var(--accent); background: var(--wash); font-weight: 700; box-shadow: inset 2px 0 var(--accent); }\nmain { overflow: auto; scrollbar-gutter: stable; }\narticle { margin: auto; max-width: 43rem; padding: clamp(34px, 5.5vw, 80px) clamp(22px, 3.5vw, 50px) 64px; box-sizing: content-box; }\n.chapter-label { display: flex; align-items: center; gap: 11px; color: var(--stamp); font-size: 13px; letter-spacing: .12em; }\n.chapter-label::before { content: \"\"; width: 29px; border-top: 1px solid; }\nh1 { font: 700 clamp(32px, 4vw, 54px)/1.35 var(--serif); letter-spacing: .045em; margin: 14px 0 8px; }\n.meta { font-size: 13px; color: var(--muted); margin: 0 0 29px; }\n.prose { border-top: 1px solid var(--line); padding-top: 12px; font: var(--size)/var(--leading) var(--serif); letter-spacing: .035em; overflow-wrap: anywhere; }\n.prose p { margin: 1em 0 0; }\n#chapter-end { margin: 38px 0 0; border-top: 1px solid var(--line); padding-top: 18px; text-align: right; }\n#chapter-end button,.step { padding: 8px 12px; border-radius: 6px; min-height: 44px; }\nfooter {\n  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;\n  padding-block: 4px max(4px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line);\n  background: var(--paper); font-size: 14px;\n}\n#contents-open { grid-column: 1; justify-self: start; }\n#steps { grid-column: 2; display: flex; gap: 10px; align-items: center; }\n#steps.reverse { flex-direction: row-reverse; }\n#settings-open { grid-column: 3; justify-self: end; }\n.step { color: var(--accent); background: var(--wash); white-space: nowrap; font-weight: 600; }\n.step:hover:enabled { box-shadow: inset 0 0 0 1px var(--accent); }\n.progress { min-width: 100px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }\n#progress-label { margin-right: 5px; font-size: 12px; }\nprogress { display: block; width: 100%; height: 3px; margin-top: 3px; accent-color: var(--accent); }\ndialog { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; width: min(360px, calc(100% - 28px)); padding: 22px; box-shadow: 0 16px 60px #14251b25; }\ndialog::backdrop { background: #18241d45; }\n.dialog-head { display: flex; align-items: center; justify-content: space-between; }\n.dialog-head h2 { margin: 0; font-size: 20px; }\n.dialog-head button { font-size: 22px; width: 44px; height: 44px; }\n#contents[open] {\n  position: fixed; inset: 0; margin: 0; width: 100%; height: 100%; max-width: none; max-height: none;\n  height: 100dvh; border: 0; border-radius: 0; padding: 0;\n  display: flex; flex-direction: column; overflow: hidden;\n}\n.contents-controls {\n  flex: none; border-bottom: 1px solid var(--line);\n  padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 6px max(16px, env(safe-area-inset-left));\n}\n.contents-controls .dialog-head { gap: 8px; margin-bottom: 8px; }\n.contents-controls h2 {\n  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;\n  overflow: hidden; overflow-wrap: anywhere; font-size: 17px; line-height: 1.35;\n}\n.contents-controls .dialog-head button { flex: none; }\n.chapter-search {\n  min-height: 44px; padding: 7px 10px; border: 1px solid var(--muted); border-radius: 5px;\n  background: var(--paper); font-size: 16px;\n}\n.contents-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.contents-actions p { color: var(--muted); font-size: 13px; margin: 0; }\n#locate-chapter { min-height: 44px; padding: 8px; border-radius: 5px; font-size: 14px; }\n#mobile-toc {\n  flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;\n  padding: 6px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));\n}\n#mobile-toc .chapter-link { min-height: 48px; line-height: 1.45; }\n#mobile-toc .chapter-link:focus-visible { outline-offset: -2px; }\n.setting { margin-top: 18px; display: grid; gap: 8px; font-size: 14px; }\n.palettes { margin: 18px 0 0; padding: 0; border: 0; }\n.palettes legend { padding: 0; font-size: 14px; }\n.palette-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }\n.palette-group { margin: 10px 0 5px; color: var(--muted); font-size: 12px; }\n.palette-row label {\n  display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 44px;\n  background: var(--paper); color: var(--ink); border: 1px solid var(--muted); border-radius: 5px;\n  cursor: pointer; font: 600 14px var(--serif);\n}\n.palette-row input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }\n.palette-row label:has(:checked) { box-shadow: inset 0 0 0 1px var(--ink); }\n#settings { max-height: calc(100dvh - 28px); overflow-y: auto; }\n.gesture-hint { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }\n.setting label { display: flex; justify-content: space-between; }\nselect { width: 100%; padding: 8px; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; }\ninput { width: 100%; accent-color: var(--accent); }\n@media (max-width: 760px), (max-height: 540px) and (pointer: coarse) {\n  .layout { grid-template-columns: 1fr; }\n  aside,#sidebar-toggle { display: none; }\n  header { min-height: 46px; gap: 8px; padding-inline: 12px; }\n  header .brand { font-size: 16px; padding-right: 9px; }\n  #reader-close { font-size: 13px; padding-inline: 4px; }\n  #contents-open { display: block; }\n  #contents-open,#settings-open { padding-inline: 6px; min-width: 44px; }\n  #settings-open b { display: none; }\n  article { padding: 32px 22px 40px; }\n  main { scrollbar-gutter: auto; }\n  footer { gap: 2px; padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right)); }\n  #steps { gap: 4px; }\n  .step { padding-inline: 8px; }\n  .progress { min-width: 42px; font-size: 12px; }\n  #progress-label { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }\n}\n@media(max-width: 350px) {\n  .step { padding-inline: 5px; }\n  #settings-open, #contents-open { font-size: 13px; }\n}\n\n/* In a paged or vertical layout the text area has two definite dimensions. */\n#reader { min-width: 0; min-height: 0; }\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) {\n  scrollbar-gutter: auto; overflow: hidden;\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) article {\n  box-sizing: border-box; height: 100%; max-width: 53rem;\n  display: grid; grid-template-rows: auto auto auto minmax(0, 1fr);\n  padding: clamp(12px, 3vh, 32px) clamp(18px, 4vw, 52px);\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) article:has(#chapter-status:not([hidden])) { grid-template-rows: auto auto auto auto minmax(0, 1fr); }\n#chapter-status { margin: 0 0 8px; color: var(--muted); font-size: 14px; }\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) h1 {\n  margin: 5px 0; font-size: clamp(23px, 3vw, 36px);\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) .meta {\n  margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line);\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) .prose {\n  min-width: 0; min-height: 0; overflow: auto; padding: 0; border: 0; overflow-anchor: none;\n}\n#reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) #chapter-end { display: none; }\n#reader[data-writing=\"vertical\"] .prose { writing-mode: vertical-rl; text-orientation: mixed; }\n#reader .prose p { margin: 0; }\n#reader .prose p + p { margin-block-start: 1em; }\n#reader[data-mode=\"scroll\"][data-writing=\"horizontal\"] .prose { padding-top: calc(12px + 1em); }\n#reader[data-mode=\"scroll\"], #reader[data-mode=\"scroll\"][data-writing=\"vertical\"] .prose { overscroll-behavior: contain; }\n#reader[data-mode=\"paged\"], #reader[data-mode=\"paged\"] .prose { touch-action: pan-y pinch-zoom; }\n#reader[data-mode=\"paged\"] .prose { overflow: hidden; }\n@media (max-height: 480px) {\n  #reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) article {\n    grid-template-rows: auto minmax(0, 1fr); padding-block: 6px;\n  }\n  #reader:is([data-mode=\"paged\"], [data-writing=\"vertical\"]) :is(.meta, .chapter-label) { display: none; }\n}\nhtml.native-scroll body { height: auto; min-height: 100dvh; display: block; }\n.native-scroll header { position: sticky; top: 0; z-index: 1; background: var(--paper); }\n.native-scroll #reader { overflow: visible; padding-bottom: 56px; }\n.native-scroll footer { position: fixed; inset: auto 0 0; z-index: 1; }\n.native-scroll aside { align-self: start; position: sticky; top: 56px; max-height: calc(100dvh - 112px); }\n</style>\n</head>\n<body>\n<header>\n  <button type=\"button\" id=\"sidebar-toggle\" class=\"tool\" aria-controls=\"chapter-sidebar\" aria-expanded=\"true\">收合章節欄</button>\n  <span class=\"brand\"><i class=\"brandmark\" aria-hidden=\"true\"></i>KomaGlide</span>\n  <span class=\"header-work\" id=\"header-work\"></span>\n  <button id=\"reader-close\" class=\"tool\" hidden>返回原站</button>\n</header>\n<div class=\"layout\" id=\"reader-layout\">\n  <aside id=\"chapter-sidebar\" aria-label=\"作品與目錄\">\n    <div class=\"cover\"><small id=\"work-source\"></small><strong id=\"work-title\">潮汐郵局</strong></div>\n    <div class=\"contents-title\"><h2>章節目錄</h2><small id=\"chapter-count\"></small></div>\n    <nav id=\"toc\" aria-label=\"章節目錄\"></nav>\n  </aside>\n  <main id=\"reader\" tabindex=\"0\" aria-labelledby=\"chapter-title\">\n    <article>\n      <div class=\"chapter-label\" id=\"number\"></div><h1 id=\"chapter-title\" tabindex=\"-1\"></h1>\n      <p class=\"meta\" id=\"meta\"></p><p id=\"chapter-status\" role=\"status\" hidden></p><div class=\"prose\" id=\"prose\"></div>\n      <div id=\"chapter-end\"></div>\n    </article>\n  </main>\n</div>\n<footer>\n  <button id=\"contents-open\" class=\"tool\" aria-haspopup=\"dialog\">目錄</button>\n  <nav id=\"steps\" aria-label=\"閱讀導覽\">\n    <button class=\"step\" id=\"previous\">上一章</button>\n    <div class=\"progress\"><span id=\"progress-label\">本章進度</span><span id=\"percent\">0%</span><progress id=\"bar\" max=\"100\" value=\"0\" aria-label=\"本章進度\"></progress></div>\n    <button class=\"step\" id=\"next\">下一章</button>\n  </nav>\n  <button id=\"settings-open\" class=\"tool\" aria-haspopup=\"dialog\"><b aria-hidden=\"true\">Aa</b>閱讀設定</button>\n</footer>\n<dialog id=\"contents\" aria-labelledby=\"contents-title\">\n  <div class=\"contents-controls\">\n    <div class=\"dialog-head\"><h2 id=\"contents-title\">章節目錄</h2><button id=\"contents-close\" aria-label=\"關閉目錄\" autofocus>×</button></div>\n    <input class=\"chapter-search\" id=\"chapter-search\" type=\"search\" aria-label=\"搜尋章名或章節序號\"\n      placeholder=\"搜尋章名或章節序號\" enterkeyhint=\"search\" autocomplete=\"off\">\n    <div class=\"contents-actions\">\n      <p id=\"chapter-results\" role=\"status\" aria-atomic=\"true\"></p>\n      <button id=\"locate-chapter\">目前章節</button>\n    </div>\n  </div>\n  <nav id=\"mobile-toc\" aria-label=\"章節清單\"></nav>\n</dialog>\n<dialog id=\"settings\" aria-labelledby=\"settings-title\">\n  <div class=\"dialog-head\"><h2 id=\"settings-title\">閱讀設定</h2><button aria-label=\"關閉設定\">×</button></div>\n  <div class=\"setting\"><label for=\"mode\">閱讀模式</label><select id=\"mode\" aria-describedby=\"gesture-hint\"><option value=\"scroll\">連續捲動</option><option value=\"paged\">逐頁翻閱</option></select><p class=\"gesture-hint\" id=\"gesture-hint\" hidden></p></div>\n  <div class=\"setting\"><label for=\"writing\">文字排列</label><select id=\"writing\"><option value=\"horizontal\">橫排（左起）</option><option value=\"vertical\">直排（右起）</option></select></div>\n  <div class=\"setting\"><label for=\"size\">字級<output id=\"size-output\" for=\"size\"></output></label><input type=\"range\" id=\"size\" min=\"16\" max=\"30\" step=\"1\" value=\"20\"></div>\n  <div class=\"setting\"><label for=\"leading\">行距</label><select id=\"leading\"><option value=\"1.65\">緊湊</option><option value=\"1.95\" selected>標準</option><option value=\"2.25\">寬鬆</option></select></div>\n  <fieldset class=\"palettes\"><legend>閱讀配色</legend>\n    <p class=\"palette-group\" id=\"light-label\">淺色</p>\n    <div class=\"palette-row\" role=\"group\" aria-labelledby=\"light-label\">\n      <label data-theme=\"paper\"><input type=\"radio\" name=\"theme\" value=\"paper\" checked>紙白</label>\n      <label data-theme=\"sepia\"><input type=\"radio\" name=\"theme\" value=\"sepia\">暖茶</label>\n      <label data-theme=\"sage\"><input type=\"radio\" name=\"theme\" value=\"sage\">鼠尾草</label>\n    </div>\n    <p class=\"palette-group\" id=\"dark-label\">深色</p>\n    <div class=\"palette-row\" role=\"group\" aria-labelledby=\"dark-label\">\n      <label data-theme=\"night\"><input type=\"radio\" name=\"theme\" value=\"night\">墨綠</label>\n      <label data-theme=\"navy\"><input type=\"radio\" name=\"theme\" value=\"navy\">午夜藍</label>\n      <label data-theme=\"black\"><input type=\"radio\" name=\"theme\" value=\"black\">純黑</label>\n    </div>\n  </fieldset>\n</dialog>\n\n\n</body>\n</html>\n", 'text/html');
+  let readerRoot;
+  function saveResume() {
+    const saved = JSON.stringify({url: location.href, workId: source.workId,
+      workTitle: source.workTitle, siteName: source.siteName, closeLabel: source.closeLabel,
+      returnUrl: source.returnUrl,
+      chapters: source.chapters.map(({id, title, order, titleEdited}) => ({id, title, order, titleEdited}))});
+    readerRoot?.setAttribute(novelResumeAttribute, saved);
+    try { sessionStorage.setItem(novelResumeKey, saved); } catch { /* DOM recovery still works. */ }
+  }
+  function clearResume() {
+    readerRoot?.removeAttribute(novelResumeAttribute);
+    try { sessionStorage.removeItem(novelResumeKey); } catch { /* Storage can be unavailable. */ }
+  }
+  document.addEventListener('visibilitychange', saveResume, {signal: request.signal});
+  window.addEventListener('pagehide', saveResume, {signal: request.signal});
   const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios) {
     const original = document.documentElement;
     const scroll = [window.scrollX, window.scrollY];
     const root = document.importNode(shell.documentElement, true);
+    readerRoot = root;
     root.setAttribute('data-komaglide-started', '');
-    original.replaceWith(root);
+    saveResume();
+    if (original) original.replaceWith(root);
+    else document.appendChild(root);
     function dispose() {
       if (request.signal.aborted) return;
       request.abort();
-      root.replaceWith(original);
+      clearResume();
+      if (original) root.replaceWith(original);
+      else root.remove();
       window.scrollTo(...scroll);
     }
     try {
@@ -3497,6 +3616,8 @@ function showNovelReader(source, request, onClose) {
     return dispose;
   }
   const overlay = document.createElement('dialog');
+  readerRoot = overlay;
+  saveResume();
   overlay.setAttribute('aria-label', 'KomaGlide 小說閱讀器');
   overlay.style.cssText = 'position:fixed;inset:0;margin:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:#fbfaf5;overflow:hidden';
   const frame = document.createElement('iframe');
@@ -3508,6 +3629,7 @@ function showNovelReader(source, request, onClose) {
   function dispose() {
     if (request.signal.aborted) return;
     request.abort();
+    clearResume();
     overlay.remove();
     void restoreViewport?.();
   }
@@ -3530,7 +3652,8 @@ function showNovelReader(source, request, onClose) {
   return dispose;
 }
 
-function openShelfNovel(chapter, related, close) {
+function openShelfNovel(chapter, related, close, {resume = false, closeLabel = t('backToLibrary'),
+  returnUrl = new URL(SHELF_HASH + 'shelf', location.href).href} = {}) {
   const [site, workId, initialChapter] = chapter.key;
   const adapter = novelSiteFor(location.hostname);
   if (!adapter || adapter.siteName !== site) throw new Error(t('invalidChapterUrl'));
@@ -3542,12 +3665,15 @@ function openShelfNovel(chapter, related, close) {
   }));
   return showNovelReader({
     chapters: related.map(item => ({id: item.key[2], title: item.chapterTitle, order: item.order,
+      titleEdited: Boolean(item.chapterTitleEdited),
       url: adapter.chapterUrl(workId, item.key[2], address).href})),
     workTitle: chapter.workTitle,
+    workId,
     siteName: site,
-    initialChapter,
+    initialChapter: resume ? undefined : initialChapter,
     storageKey: novelStorageKey(adapter, workId),
-    closeLabel: t('backToLibrary'),
+    closeLabel,
+    returnUrl,
     cacheFailure: t('novelCacheFailed'),
     // Cache publisher metadata when an open reader fetches a removed chapter again.
     loadChapter: novelLoader(adapter, workId),
@@ -3571,7 +3697,9 @@ function runSourceNovel() {
   const root = document.documentElement;
   const book = adapter?.detect(root, address);
   if (!book) return false;
+  root.querySelectorAll('[data-komaglide-novel-launch]').forEach(button => button.remove());
   const launch = document.createElement('button');
+  launch.setAttribute('data-komaglide-novel-launch', '');
   launch.type = 'button';
   launch.textContent = 'KomaGlide 小說閱讀器';
   launch.style.cssText = 'margin:8px 0 14px;padding:8px 14px;border:1px solid #305c46;border-radius:5px;color:#fff;background:#305c46;font:600 14px system-ui;cursor:pointer';
@@ -3609,6 +3737,10 @@ function runSourceNovel() {
   let pending = adapter.readingOrigin && book.chapterId
     ? pendingNovelLaunch(adapter, book, address).catch(() => null) : null;
   launch.onclick = async () => open(await pending);
+  registerMenu('KomaGlide 小說閱讀器', () => {
+    if (active) window.focus();
+    else void launch.onclick();
+  });
   if (pending) void pending.then(value => {
     pending = null;
     if (value) void open(value);
@@ -6167,22 +6299,20 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
   const language = read(languageKey).catch(() => null);
   async function start() {
     const localePreference = await language;
-    // Stay can inject the script again in a separate JavaScript context.
-    // The document element is shared by those contexts.
-    if (!location.hash.startsWith(SHELF_HASH)) {
-      const root = document.documentElement;
-      if (root.hasAttribute('data-komaglide-started')) return;
-      root.setAttribute('data-komaglide-started', '');
-    }
+    document.documentElement?.setAttribute('data-komaglide-started', '');
     setLocale(localePreference);
     registerMenu(t('openKomaGlideLibrary'), openShelf);
     registerMenu(t('novelShelf'), openNovelShelf);
-    if (location.hash.startsWith(SHELF_HASH)) displayShelf();
+    if (restoreNovelReader()) return;
+    if (location.hash.startsWith(SHELF_HASH)) {
+      document.documentElement?.removeAttribute('data-komaglide-shelf');
+      displayShelf();
+    }
     else if (!runSourceNovel()) runSource();
   }
   if (location.hash.startsWith(SHELF_HASH)) {
-    document.komaGlideShelfActive = true;
-    if (document.readyState === 'loading') {
+    if (document.readyState === 'loading' &&
+        !document.documentElement?.matches('[data-komaglide-started],[data-komaglide-shelf]')) {
       document.open();
       document.write('<!doctype html><html data-komaglide-opening><head></head><body></body></html>');
       document.close();
@@ -6197,4 +6327,13 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
   } else {
     void start();
   }
+  // Install after document.open(), which clears document/window listeners.
+  document.addEventListener(probeEvent, event => {
+    event.preventDefault();
+    refreshMenus();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) refreshMenus(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshMenus();
+  });
 })();

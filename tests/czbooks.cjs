@@ -24,14 +24,18 @@ function installManager(stayStyle) {
   const register = (name, callback) => {
     window.registrations.push(name);
     window.commands.set(name, callback);
+    return name;
   };
+  const unregister = name => window.commands.delete(name);
   const openTab = url => { window.shelfUrl = url; };
   if (stayStyle) {
     window.GM.getValue = (key, fallback) => values.get(key) ?? fallback;
     window.GM.registerMenuCommand = register;
+    window.GM.unregisterMenuCommand = unregister;
     window.GM.openInTab = openTab;
   } else {
     window.GM_registerMenuCommand = register;
+    window.GM_unregisterMenuCommand = unregister;
     window.GM_openInTab = openTab;
   }
 }
@@ -68,6 +72,111 @@ async function swipeAtChapterEnd(page, reader) {
     }
     await session.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
   } finally { await session.detach(); }
+}
+
+async function verifyPagedGestures(page, reader) {
+  const session = useWebKit ? null : await page.context().newCDPSession(page);
+  const prose = reader.locator('#prose');
+  const counter = reader.locator('#percent');
+  async function settings(mode, writing) {
+    await reader.locator('#settings-open').click();
+    await reader.locator('#writing').selectOption(writing);
+    await reader.locator('#mode').selectOption(mode);
+    await reader.getByRole('button', {name: '關閉設定'}).click();
+  }
+  const currentPage = async () => Number((await counter.innerText()).split(' / ')[0]);
+  async function tap(fraction) {
+    const box = await prose.boundingBox();
+    await page.touchscreen.tap(box.x + box.width * fraction, box.y + box.height / 2);
+  }
+  async function swipe(target, dx, dy, {x = 0.5, y = 0.5, fingers = 1, cancel = false, hold = false} = {}) {
+    const box = await target.boundingBox();
+    const start = {x: box.x + box.width * x, y: box.y + box.height * y};
+    if (session) {
+      const points = fraction => Array.from({length: fingers}, (_, id) => ({
+        id, x: start.x + dx * fraction + id * 25, y: start.y + dy * fraction
+      }));
+      await session.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: points(0)});
+      if (hold) await new Promise(resolve => setTimeout(resolve, 420));
+      for (const fraction of [0.45, 1]) {
+        await session.send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: points(fraction)});
+      }
+      await session.send('Input.dispatchTouchEvent', {type: cancel ? 'touchCancel' : 'touchEnd', touchPoints: []});
+      return;
+    }
+    // Playwright WebKit exposes native taps but no swipe injection. Use the
+    // element under the finger as the target, including padding outside #prose.
+    await target.evaluate(async (element, {x, y, dx, dy, fingers, cancel, hold}) => {
+      const doc = element.ownerDocument;
+      const bounds = element.getBoundingClientRect();
+      const sx = bounds.x + bounds.width * x, sy = bounds.y + bounds.height * y;
+      const hit = doc.elementFromPoint(sx, sy);
+      const phases = [['touchstart', 'pointerdown', 0], ['touchmove', 'pointermove', 0.45],
+        ['touchmove', 'pointermove', 1], cancel ? ['touchcancel', 'pointercancel', 1] : ['touchend', 'pointerup', 1]];
+      for (const [type, pointer, fraction] of phases) {
+        const touches = Array.from({length: fingers}, (_, identifier) => ({
+          identifier, target: hit, clientX: sx + dx * fraction + identifier * 25, clientY: sy + dy * fraction
+        }));
+        for (const {identifier, clientX, clientY} of touches) {
+          hit.dispatchEvent(new doc.defaultView.PointerEvent(pointer, {bubbles: true, cancelable: true,
+            pointerType: 'touch', pointerId: identifier + 1, isPrimary: identifier === 0, clientX, clientY}));
+        }
+        const event = new doc.defaultView.Event(type, {bubbles: true, cancelable: true});
+        Object.defineProperties(event, {changedTouches: {value: touches},
+          touches: {value: type === 'touchend' || type === 'touchcancel' ? [] : touches}});
+        hit.dispatchEvent(event);
+        if (type === 'touchstart' && hold) await new Promise(resolve => setTimeout(resolve, 420));
+      }
+    }, {x, y, dx, dy, fingers, cancel, hold});
+  }
+  try {
+    await settings('paged', 'horizontal');
+    assert.ok(Number((await counter.innerText()).split(' / ')[1]) >= 2);
+    const heading = reader.locator('#chapter-title');
+    const article = reader.locator('#reader article');
+    await swipe(heading, -40, 27);
+    assert.equal(await currentPage(), 2, 'short diagonal swipe starting on heading advances exactly once');
+    await swipe(article, 48, 3, {y: 0.01});
+    assert.equal(await currentPage(), 1, 'backward swipe starting in the top margin');
+    await swipe(prose, -40, 20);
+    assert.equal(await currentPage(), 2, 'short diagonal swipe in prose');
+    await tap(0.15);
+    assert.equal(await currentPage(), 1, 'horizontal left tap goes back one page');
+    await tap(0.85);
+    assert.equal(await currentPage(), 2, 'horizontal right tap advances one page');
+    await tap(0.5);
+    assert.equal(await currentPage(), 2, 'center tap preserves the page');
+    for (const [action, dx, dy, options] of [
+      ['small drag at the right edge', -18, -4, {x: 0.85}],
+      ['vertical pan', -18, -80], ['two-finger pan', -45, 2, {fingers: 2}],
+      ['cancelled swipe', -44, 2, {cancel: true}], ['long press', 0, 0, {x: 0.85, hold: true}]
+    ]) {
+      await swipe(prose, dx, dy, options);
+      assert.equal(await currentPage(), 2, action + ' preserves the page');
+    }
+    await prose.locator('p').first().evaluate(p => {
+      const range = p.ownerDocument.createRange();
+      range.selectNodeContents(p);
+      const selection = p.ownerDocument.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    await swipe(prose, -50, 0);
+    assert.equal(await currentPage(), 2, 'swiping with text selected preserves the page');
+    await prose.evaluate(p => p.ownerDocument.getSelection().removeAllRanges());
+    await tap(0.15);
+    await settings('paged', 'vertical');
+    assert.equal(await currentPage(), 1);
+    await swipe(prose, 40, -20);
+    assert.equal(await currentPage(), 2, 'vertical writing advances on a rightward swipe');
+    await tap(0.85);
+    assert.equal(await currentPage(), 1, 'vertical writing goes back on a right tap');
+    await tap(0.15);
+    assert.equal(await currentPage(), 2, 'vertical writing advances on a left tap');
+    await swipe(heading, -40, 0);
+    assert.equal(await currentPage(), 1, 'vertical writing goes back on a leftward swipe');
+    await settings('scroll', 'horizontal');
+  } finally { await session?.detach(); }
 }
 
 async function verifyStore(page) {
@@ -152,12 +261,72 @@ async function verifyManagedNovel(page, reader) {
   assert.deepEqual(names, ['潮汐小說', '回港']);
 }
 
+async function verifyResume(context, page, reader, ios) {
+  const menus = ['開啟 KomaGlide 書庫', '小說書庫', 'KomaGlide 小說閱讀器'];
+  for (const event of ['pageshow', 'visibilitychange', 'reinjection']) {
+    await page.evaluate(event => {
+      window.commands.clear();
+      if (event === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+      if (event === 'visibilitychange') {
+        Object.defineProperty(document, 'visibilityState', {configurable: true, value: 'visible'});
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.visibilityState;
+      }
+    }, event);
+    if (event === 'reinjection') await page.addScriptTag({path: dist});
+    await page.waitForFunction(() => window.commands.size === 3);
+    assert.deepEqual(await page.evaluate(() => [...window.commands.keys()]), menus, event + ' restores menus');
+    assert.equal(await reader.locator('#reader').count(), 1, 'A live reader is not mounted twice');
+  }
+  await reader.locator('#reader').evaluate(element => {
+    const doc = element.ownerDocument;
+    const area = doc.documentElement.classList.contains('native-scroll') ? doc.scrollingElement : element;
+    area.scrollTop = 450;
+    doc.defaultView.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+  });
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('kg1.novel.czbooks.sample.progress.c3'))?.offset > 0);
+  if (ios) {
+    // A new JS realm with the old HTML models a discarded Stay context. No
+    // event listeners, manager commands, or tab session storage survive here.
+    const html = await page.evaluate(() => {
+      const root = document.documentElement.cloneNode(true);
+      root.querySelectorAll('script').forEach(script => script.remove());
+      return '<!doctype html>' + root.outerHTML;
+    });
+    const restored = await context.newPage();
+    await restored.route(catalog, route => route.fulfill({contentType: 'text/html', body: html}));
+    await restored.goto(catalog);
+    await restored.getByText(body(3)).waitFor();
+    assert.ok(await restored.evaluate(() => scrollY) > 300, 'Inert reader HTML restores its saved position');
+    await restored.getByRole('button', {name: '閱讀設定'}).click();
+    await restored.getByRole('button', {name: '關閉設定'}).click();
+    await restored.unroute(catalog);
+    await restored.getByRole('button', {name: '返回原站'}).click();
+    await restored.getByRole('button', {name: 'KomaGlide 小說閱讀器', exact: true}).waitFor();
+    await restored.close();
+  }
+  // A discarded whole tab reloads the source document. Its tab-local resume
+  // record must reopen the current chapter, rather than the original entry.
+  await page.reload();
+  await reader.getByText(body(3)).waitFor();
+  assert.ok(await reader.locator('#reader').evaluate(element =>
+    Math.max(element.scrollTop, element.ownerDocument.scrollingElement.scrollTop)) > 300,
+    'Reloading restores the active chapter and its position');
+  await reader.getByRole('button', {name: '返回原站'}).click();
+  await page.getByRole('button', {name: 'KomaGlide 小說閱讀器', exact: true}).waitFor();
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('kg1.novel-resume')), null,
+    'Explicitly closing the reader clears automatic resume');
+  await page.evaluate(() => window.commands.get('KomaGlide 小說閱讀器')());
+  await reader.getByText(body(3)).waitFor();
+}
+
 async function run(ios) {
   const options = {viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true,
     ...(ios ? {userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS like Mac OS X) AppleWebKit/605.1.15"} : {})};
   const browser = useWebKit ? await webkit.launchPersistentContext('', options) : await launchSiteBrowser();
   try {
     const context = useWebKit ? browser : await browser.newContext(options);
+    context.on('page', page => page.on('pageerror', error => console.error('Page error:', error)));
     await context.addInitScript(installManager, ios);
     await context.addInitScript({path: dist});
     const fetched = [];
@@ -191,8 +360,10 @@ async function run(ios) {
     await reader.getByText(body(1)).waitFor();
     await page.addScriptTag({path: dist});
     assert.equal(await reader.locator('#reader').count(), 1);
-    const registrations = await page.evaluate(() => window.registrations);
-    assert.deepEqual(registrations, ['開啟 KomaGlide 書庫', '小說書庫'], 'The reader has a single entry on the page');
+    await page.waitForFunction(() => window.commands.size === 3);
+    assert.deepEqual(await page.evaluate(() => [...window.commands.keys()]),
+      ['開啟 KomaGlide 書庫', '小說書庫', 'KomaGlide 小說閱讀器'], 'Menus survive reinjection without duplicate entries');
+    await verifyPagedGestures(page, reader);
     if (ios) {
       assert.equal(await page.evaluate(() => {
         window.scrollTo(0, 300);
@@ -208,6 +379,7 @@ async function run(ios) {
     await reader.getByRole('button', {name: '目錄', exact: true}).click();
     await reader.locator('#mobile-toc').getByRole('button', {name: /回港/}).click();
     await reader.getByText(body(3)).waitFor();
+    await verifyResume(context, page, reader, ios);
     await reader.getByRole('button', {name: '返回原站'}).click();
     await page.getByRole('button', {name: 'KomaGlide 小說閱讀器'}).click();
     await reader.getByText(body(3)).waitFor();
@@ -291,6 +463,8 @@ async function run(ios) {
     await swipeAtChapterEnd(page, reader);
     await reader.getByText(body(3)).waitFor();
     await reader.getByText('第 3 章', {exact: true}).waitFor();
+    await page.reload();
+    await reader.getByText(body(3)).waitFor();
     await reader.getByRole('button', {name: '返回書庫'}).click();
     await page.getByRole('heading', {name: '潮汐小說'}).waitFor();
     await page.getByRole('link', {name: '候船室'}).click();
@@ -309,7 +483,7 @@ async function run(ios) {
     await context.setOffline(false);
     await verifyStore(page);
     await verifyManagedNovel(page, reader);
-    console.log('Czbooks cache, offline reader, original chapter order, favorites, quota, comic ZIP exclusion, and managed titles passed');
+    console.log('Czbooks gestures, lifecycle/menu recovery, cache, offline reader, chapter order, favorites, quota, comic ZIP exclusion and managed titles passed');
   } finally {
     await browser.close();
   }

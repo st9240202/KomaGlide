@@ -683,7 +683,8 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
             item.key[0] === key[0] && item.key[1] === key[1]).sort(chaptersInOrder);
           if (!related.some(item => item.key[2] === key[2])) throw new Error(t('chapterRemoved'));
           $('reader').hidden = true;
-          disposeNovel = openNovel(chapter, related, () => { location.hash = shelfHash; });
+          disposeNovel = openNovel(chapter, related, () => { location.hash = shelfHash; },
+            {returnUrl: new URL(shelfHash, location.href).href});
           document.title = chapter.chapterTitle + ' · KomaGlide';
           return;
         }
