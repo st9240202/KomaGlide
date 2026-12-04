@@ -60,7 +60,7 @@ async function readNovelPage(url, signal) {
 
 function novelLoader(adapter, workId, currentPage, saveCatalog) {
   return async (chapter, signal) => {
-    const fromPage = currentPage && currentPage.chapterId === chapter.id;
+    const fromPage = currentPage && (adapter.singlePageBook || currentPage.chapterId === chapter.id);
     if (!fromPage || adapter.paginatedChapters || !navigator.onLine) {
       const cached = await readNovelChapter([adapter.siteName, workId, chapter.id]).catch(() => null);
       signal.throwIfAborted();
