@@ -23,7 +23,8 @@ async function run() {
     });
     await context.addInitScript({path: path.resolve(__dirname, '../dist/komaglide.user.js')});
     const responses = new Map([
-      ['/book/123', html('<div class="bookinfocont"><h2 class="title"><b class="name">測試小說</b>言情</h2></div>' +
+      ['/book/123', html('<div class="bookinfocont"><h2 class="title"><b class="name">測試小說</b>言情</h2>' +
+        '<div class="funbtn"><div><a href="/book/chapter/911">繼續閱讀</a></div></div></div>' +
         '<ul id="chapterlist">' + row(912, 2, '第2章') + row(911, 1, '第1章') + '</ul>')],
       [chapterPath(911), chapter('第1章', '<style>.icon-5:before { content: "\\4e00"; }</style>' +
         '<p>第<i class="icon-5"></i>段<span hidden>無關內容</span><br>首章換行。</p>')],
@@ -39,6 +40,7 @@ async function run() {
     const launch = page.locator('[data-komaglide-novel-launch]');
     const reader = page.frameLocator('iframe[title="KomaGlide 小說閱讀器"]');
     await page.goto(bookUrl + '?fromread=http://412lala.com/book/456');
+    await page.locator('.funbtn > div + [data-komaglide-novel-launch]').waitFor();
     await launch.click();
     await reader.getByText('第一段', {exact: true}).waitFor();
     assert.deepEqual(await reader.locator('#prose p').allTextContents(), ['第一段', '首章換行。']);

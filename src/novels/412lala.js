@@ -55,7 +55,9 @@ novelAdapters.push({
     const workId = lalaBookPath.exec(address.pathname)?.[1];
     const title = root.querySelector('.bookinfocont h2.title');
     const workTitle = title?.querySelector('.name')?.textContent.trim();
-    return workId && workTitle && root.querySelector('#chapterlist a[href]') ? {workId, title, workTitle} : null;
+    if (!workId || !workTitle || !root.querySelector('#chapterlist a[href]')) return null;
+    const launchContainer = title.parentElement.querySelector('.funbtn');
+    return {workId, title, workTitle, launchContainer};
   },
   catalog(root, address, _workId, chapterId) {
     const chapters = new Map();

@@ -333,7 +333,10 @@ function runSourceNovel() {
   launch.type = 'button';
   launch.textContent = 'KomaGlide 小說閱讀器';
   launch.style.cssText = 'margin:8px 0 14px;padding:8px 14px;border:1px solid #305c46;border-radius:5px;color:#fff;background:#305c46;font:600 14px system-ui;cursor:pointer';
-  book.title.after(launch);
+  if (book.launchContainer) {
+    launch.style.cssText += ';display:block;min-height:44px;max-width:100%;margin:8px 0 0';
+    book.launchContainer.append(launch);
+  } else book.title.after(launch);
   let active;
   async function open(pending) {
     if (active || !root.isConnected) return;

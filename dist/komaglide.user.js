@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.53
+// @version      0.7.54
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -3757,7 +3757,10 @@ function runSourceNovel() {
   launch.type = 'button';
   launch.textContent = 'KomaGlide 小說閱讀器';
   launch.style.cssText = 'margin:8px 0 14px;padding:8px 14px;border:1px solid #305c46;border-radius:5px;color:#fff;background:#305c46;font:600 14px system-ui;cursor:pointer';
-  book.title.after(launch);
+  if (book.launchContainer) {
+    launch.style.cssText += ';display:block;min-height:44px;max-width:100%;margin:8px 0 0';
+    book.launchContainer.append(launch);
+  } else book.title.after(launch);
   let active;
   async function open(pending) {
     if (active || !root.isConnected) return;
@@ -3869,7 +3872,9 @@ novelAdapters.push({
     const workId = lalaBookPath.exec(address.pathname)?.[1];
     const title = root.querySelector('.bookinfocont h2.title');
     const workTitle = title?.querySelector('.name')?.textContent.trim();
-    return workId && workTitle && root.querySelector('#chapterlist a[href]') ? {workId, title, workTitle} : null;
+    if (!workId || !workTitle || !root.querySelector('#chapterlist a[href]')) return null;
+    const launchContainer = title.parentElement.querySelector('.funbtn');
+    return {workId, title, workTitle, launchContainer};
   },
   catalog(root, address, _workId, chapterId) {
     const chapters = new Map();
