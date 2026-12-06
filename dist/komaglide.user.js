@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.54
+// @version      0.7.55
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -5430,7 +5430,7 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
     let bufferMode = view.bufferMode === 'ahead' ? 'ahead' : 'chapter';
     const defaultParallelPreload = defaultParallelPreloadFor(first);
     const savedParallelPreload = PARALLEL_PRELOAD_CHOICES.includes(view.parallelPreload) ? view.parallelPreload : null;
-    let bufferScheduled = false, bufferReadyAt = 0, bufferCursor = 0;
+    let bufferScheduled = false, bufferReadyAt = 0, bufferCursor = 0, bufferTimer = null;
     let bufferGroup, bufferPosition, bufferLayout, bufferRevision = 0;
     const bufferAttempts = new WeakMap();
     const bufferRetries = new WeakMap();
@@ -5654,26 +5654,50 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
     function scheduleBuffer() {
       if ((!overlay && !preload) || stopped || bufferScheduled) return;
       bufferScheduled = true;
+      // Only idle detection and retry backoff need a timer. WebKit can throttle
+      // timers in background tabs; successful batches should chain directly
+      // from their network/storage completion instead.
+      const delay = bufferReadyAt - performance.now();
+      if (delay > 0) bufferTimer = setTimeout(runBuffer, delay);
+      else runBuffer();
+    }
+    function runBuffer() {
+      bufferTimer = null;
+      if (stopped) {
+        bufferScheduled = false;
+        return;
+      }
       // Start behind queued visible work. Native pagers keep using the same
       // serial queue because selecting a new page replaces the current image.
-      setTimeout(() => {
-        const task = imageTasks.then(bufferNextPage);
-        // Independent requests don't block a turn to a page outside their batch.
-        const finished = task.catch(error => {
-          console.warn('[KomaGlide]', error);
-          if (preload) message.textContent = error.message;
-          return false;
-        });
-        if (!(group === groups[0] && liveChapter?.parallelPages)) imageTasks = finished;
-        void finished.then(more => {
-          bufferScheduled = false;
-          if (more) scheduleBuffer();
-          else if (preload && !stopped) {
-            onPreloadFinished(message.textContent || (failedBuffers.size ? bufferFailure([...failedBuffers]) : ''));
-          }
-        });
-      }, Math.max(100, bufferReadyAt - performance.now()));
+      const task = imageTasks.then(bufferNextPage);
+      // Independent requests don't block a turn to a page outside their batch.
+      const finished = task.catch(error => {
+        console.warn('[KomaGlide]', error);
+        if (preload) message.textContent = error.message;
+        return false;
+      });
+      if (!(group === groups[0] && liveChapter?.parallelPages)) imageTasks = finished;
+      void finished.then(more => {
+        bufferScheduled = false;
+        if (more) scheduleBuffer();
+        else if (preload && !stopped) {
+          onPreloadFinished(message.textContent || (failedBuffers.size ? bufferFailure([...failedBuffers]) : ''));
+        }
+      });
     }
+    function resumeBuffer() {
+      if (document.hidden || stopped) return;
+      // A suspended tab can return before its overdue timer is delivered.
+      // Keep an active batch intact so a resume never starts duplicate work.
+      if (bufferTimer !== null) {
+        clearTimeout(bufferTimer);
+        bufferTimer = null;
+        bufferScheduled = false;
+      }
+      scheduleBuffer();
+    }
+    document.addEventListener('visibilitychange', resumeBuffer, {signal:controller.signal});
+    window.addEventListener('pageshow', resumeBuffer, {signal:controller.signal});
 
     async function drawPage(figure, ticket) {
       const obsolete = () => stopped || requests.get(figure) !== ticket;
@@ -6125,6 +6149,7 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
       controls?.destroy();
       cancelAnimationFrame(scrollFrame);
       clearTimeout(progressTimer);
+      clearTimeout(bufferTimer);
       imageObserver?.disconnect();
       boundary.disconnect();
       for (const {url} of displayedImages.values()) URL.revokeObjectURL(url);
