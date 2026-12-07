@@ -29,7 +29,7 @@ async function readPage(dialog, n) {
   assert(await el.evaluate(async img => { await img.decode(); return img.src.startsWith('blob:') && img.naturalWidth === 4; }));
 }
 
-async function testGallery(browser, bundle, origin) {
+async function testGallery(browser, bundle, origin, heldFailure = null) {
   const gallery = origin + galleryPath;
   const reader = n => origin + readerPath(n);
   const page = await browser.newPage();
@@ -43,6 +43,8 @@ async function testGallery(browser, bundle, origin) {
     window.pendingImages = 0;
     window.peakImages = 0;
     window.failImage = null;
+    window.holdImage = null;
+    window.heldImages = [];
     window.GM_xmlhttpRequest = req => {
       if (!req.anonymous || req.redirect !== 'error' || req.headers?.Referer !== location.origin + '/' ||
             new URL(req.url).hostname !== 'one.two.hath.network') {
@@ -52,12 +54,14 @@ async function testGallery(browser, bundle, origin) {
       window.pendingImages++;
       window.peakImages = Math.max(window.peakImages, window.pendingImages);
       const fail = req.url === window.failImage;
-      setTimeout(() => {
+      const complete = () => {
         window.pendingImages--;
         req.onload(fail ? {status:503} : {
           status:200, response:new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))], {type:'image/png'})
         });
-      }, 150);
+      };
+      if (req.url === window.holdImage) window.heldImages.push(complete);
+      else setTimeout(complete, 150);
     };
   }, png.toString('base64'));
   const fetched = [];
@@ -84,8 +88,34 @@ async function testGallery(browser, bundle, origin) {
   assert.deepEqual(fetched, []);
   assert.deepEqual(await page.evaluate(() => window.imageReads), []);
   if (origin === 'https://exhentai.org') await page.evaluate(url => { window.failImage = url; }, image(4));
+  if (heldFailure) await page.evaluate(url => { window.holdImage = url; }, image(4));
   let dialog = await openReader();
   await readPage(dialog, 3);
+  if (heldFailure) {
+    // A broken CDN request is still pending when the reader skips that page.
+    // The next page must display before the bad request returns or times out.
+    if (heldFailure === 'scroll') {
+      await dialog.getByRole('button', {name:'閱讀設定', exact:true}).click();
+      await dialog.getByRole('combobox', {name:'閱讀模式'}).selectOption('scroll');
+      await dialog.getByRole('button', {name:'閱讀設定', exact:true}).click();
+    } else await page.keyboard.press('PageDown');
+    await page.waitForFunction(() => window.heldImages.length === 1);
+    if (heldFailure === 'scroll') await dialog.locator('figure[data-index="8"]').scrollIntoViewIfNeeded();
+    else await page.keyboard.press('PageDown');
+    await readPage(dialog, heldFailure === 'scroll' ? 8 : 5);
+    await page.evaluate(() => {
+      window.holdImage = null;
+      window.heldImages.splice(0).forEach(complete => complete());
+    });
+    await dialog.locator('.buffer-progress').filter({hasText:'已保存 7／8 頁 · 有缺頁，見閱讀設定'}).waitFor({timeout:12000});
+    if (heldFailure === 'scroll') await dialog.locator('figure[data-index="6"]').scrollIntoViewIfNeeded();
+    else await page.keyboard.press('PageDown');
+    await readPage(dialog, 6);
+    assert.deepEqual((await readSavedChapter(page, '777', '777')).pages.map(row => row.index), [1,2,3,5,6,7,8]);
+    await page.close();
+    console.log(origin + ' ' + heldFailure + ': skipping a stalled, failed image keeps later pages readable');
+    return;
+  }
   const settings = dialog.getByRole('button', {name:'閱讀設定', exact:true});
   const buffering = dialog.getByRole('combobox', {name:'緩衝模式'});
   const parallelPreload = dialog.getByRole('combobox', {name:'並行預載數'});
@@ -204,6 +234,7 @@ async function run() {
     for (const origin of ['https://e-hentai.org', 'https://exhentai.org']) {
       await testGallery(browser, bundle, origin);
     }
+    for (const mode of ['single', 'scroll']) await testGallery(browser, bundle, 'https://exhentai.org', mode);
   } finally {
     await browser.close();
     await rm(dir, {recursive:true, force:true});

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KomaGlide
 // @namespace    https://komaglide.local/
-// @version      0.7.55
+// @version      0.7.56
 // @updateURL    https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @downloadURL  https://raw.githubusercontent.com/st9240202/KomaGlide/main/dist/komaglide.user.js
 // @description  閱讀漫畫與小說、保存漫畫圖片，並從腳本選單開啟本站書庫。
@@ -5472,12 +5472,16 @@ dialog.kg-thumb-picker[open] { display: flex; flex-direction: column; }
       const ticket = Symbol();
       requests.set(figure, ticket);
       pendingDraws.set(figure, ticket);
-      imageTasks = imageTasks.then(() => drawPage(figure, ticket)).catch(err => {
+      // Independent pages must not wait for an earlier visible page's stalled
+      // download. The site request limiter still bounds network concurrency.
+      const independent = group === groups[0] && liveChapter?.parallelPages;
+      const task = (independent ? Promise.resolve() : imageTasks).then(() => drawPage(figure, ticket)).catch(err => {
         if (!stopped && requests.get(figure) === ticket) showPageRetry(figure, err.message);
       }).finally(() => {
         if (pendingDraws.get(figure) === ticket) pendingDraws.delete(figure);
         scheduleBuffer();
       });
+      if (!independent) imageTasks = task;
     }
     function releaseFigure(figure) {
       requests.delete(figure);
