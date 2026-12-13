@@ -4,7 +4,7 @@ import { makeReaderThumbnail, mountReaderControls, watchReaderTheme, readerPrefe
 import { makeComicZip, validateComicZip } from './comic-zip.js';
 import { mountShelfManagement } from './shelf-management.js';
 
-export function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, openNovel, legacyView }) {
+export function mountShelf(routePrefix, { announce, changes, messageFor, saveLanguage, openNovel, readNovelPreferences, legacyView }) {
   localizeDocument();
   const $ = id => document.getElementById(id);
   const languagePicker = $('library-language');
@@ -682,9 +682,11 @@ export function mountShelf(routePrefix, { announce, changes, messageFor, saveLan
           const related = data.chapters.filter(item => item.kind === 'novel' &&
             item.key[0] === key[0] && item.key[1] === key[1]).sort(chaptersInOrder);
           if (!related.some(item => item.key[2] === key[2])) throw new Error(t('chapterRemoved'));
+          const preferences = await readNovelPreferences();
+          if (version !== token) return;
           $('reader').hidden = true;
           disposeNovel = openNovel(chapter, related, () => { location.hash = shelfHash; },
-            {returnUrl: new URL(shelfHash, location.href).href});
+            {preferences, returnUrl: new URL(shelfHash, location.href).href});
           document.title = chapter.chapterTitle + ' · KomaGlide';
           return;
         }

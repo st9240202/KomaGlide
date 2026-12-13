@@ -2,8 +2,21 @@ const novelAdapters = [];
 let disposeSourceNovel;
 const novelResumeKey = PREFIX + 'novel-resume';
 const novelResumeAttribute = 'data-komaglide-novel';
+const novelPreferencesKey = PREFIX + 'novel.preferences.v1';
+let preferenceWrites = Promise.resolve();
 
-function restoreNovelReader() {
+async function readNovelPreferences() {
+  await preferenceWrites;
+  return read(novelPreferencesKey).catch(() => null);
+}
+
+function saveNovelPreferences(preferences) {
+  // A slider drag can produce several writes before the manager finishes the first.
+  const snapshot = {...preferences};
+  preferenceWrites = preferenceWrites.then(() => write(novelPreferencesKey, snapshot)).catch(() => {});
+}
+
+async function restoreNovelReader() {
   let saved;
   try {
     saved = JSON.parse(document.documentElement?.getAttribute(novelResumeAttribute) ||
@@ -39,6 +52,7 @@ function restoreNovelReader() {
     } else location.reload();
   }, {
     resume: true, closeLabel: saved.closeLabel || '返回原站', returnUrl: returnUrl?.href,
+    preferences: await readNovelPreferences(),
   });
   registerMenu('KomaGlide 小說閱讀器', () => window.focus());
   return true;
@@ -190,6 +204,7 @@ async function openSourceNovel(adapter, book, root, address, signal, pending) {
     chapters, workId, workTitle, siteName: adapter.siteName, initialChapter: pending?.chapters ? undefined : chapterId,
     returnUrl: pending?.sourceUrl || address.href,
     storageKey: novelStorageKey(adapter, workId), cacheFailure: t('novelCacheFailed'),
+    preferences: await readNovelPreferences(),
     loadChapter: novelLoader(adapter, workId, {chapterId, workTitle, root, address}, saveCatalog),
     partialCatalog: !fullCatalog,
     refreshCatalog: chapterId && !pending?.chapters ? (signal, update) => refreshNovelCatalog(adapter, bookUrl, workId, signal, async fresh => {
@@ -201,6 +216,7 @@ async function openSourceNovel(adapter, book, root, address, signal, pending) {
 }
 
 function showNovelReader(source, request, onClose) {
+  source.savePreferences = saveNovelPreferences;
   const shell = new DOMParser().parseFromString(/* INSERT_NOVEL_DOCUMENT */, 'text/html');
   let readerRoot;
   function saveResume() {
@@ -282,7 +298,7 @@ function showNovelReader(source, request, onClose) {
   return dispose;
 }
 
-function openShelfNovel(chapter, related, close, {resume = false, closeLabel = t('backToLibrary'),
+function openShelfNovel(chapter, related, close, {preferences, resume = false, closeLabel = t('backToLibrary'),
   returnUrl = new URL(SHELF_HASH + 'shelf', location.href).href} = {}) {
   const [site, workId, initialChapter] = chapter.key;
   const adapter = novelSiteFor(location.hostname);
@@ -302,6 +318,7 @@ function openShelfNovel(chapter, related, close, {resume = false, closeLabel = t
     siteName: site,
     initialChapter: resume ? undefined : initialChapter,
     storageKey: novelStorageKey(adapter, workId),
+    preferences,
     closeLabel,
     returnUrl,
     cacheFailure: t('novelCacheFailed'),

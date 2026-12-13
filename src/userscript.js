@@ -156,6 +156,7 @@
       ...getShelfEvents(),
       saveLanguage: value => write(languageKey, value),
       openNovel: openShelfNovel,
+      readNovelPreferences,
       legacyView: await read(VIEW).catch(() => null),
     });
     document.getElementById('offline-state').textContent = location.host;
@@ -1770,7 +1771,7 @@
     setLocale(localePreference);
     registerMenu(t('openKomaGlideLibrary'), openShelf);
     registerMenu(t('novelShelf'), openNovelShelf);
-    if (restoreNovelReader()) return;
+    if (await restoreNovelReader()) return;
     if (location.hash.startsWith(SHELF_HASH)) {
       document.documentElement?.removeAttribute('data-komaglide-shelf');
       displayShelf();

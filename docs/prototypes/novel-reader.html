@@ -315,7 +315,7 @@ function mountNovelReader(document, window, source) {
   'use strict';
   const {chapters, workTitle, loadChapter, initialChapter, close, signal} = source;
   let partialCatalog = Boolean(source.partialCatalog);
-  const storageKey = source.storageKey;
+  const key = source.storageKey;
   const $ = id => document.getElementById(id);
   const reader = $('reader');
   const contents = $('contents');
@@ -324,7 +324,6 @@ function mountNovelReader(document, window, source) {
   const locateChapter = $('locate-chapter');
   const sidebar = $('chapter-sidebar');
   const sidebarToggle = $('sidebar-toggle');
-  const key = storageKey;
   $('work-source').textContent = source.siteName;
   $('work-title').textContent = workTitle;
   $('header-work').textContent = workTitle;
@@ -336,14 +335,30 @@ function mountNovelReader(document, window, source) {
     if (source.closeLabel) $('reader-close').textContent = source.closeLabel;
     $('reader-close').onclick = close;
   }
-  let saved;
-  try { saved = JSON.parse(window.localStorage.getItem(key)); } catch { /* Private browsing can disable storage. */ }
-  const state = saved && typeof saved === 'object' ? saved : {};
+  function readLocal(name) {
+    try { return JSON.parse(window.localStorage.getItem(name)); }
+    catch { return null; }
+  }
+  const saved = readLocal(key);
+  const state = {chapter: saved?.chapter, anchor: saved?.anchor};
+  // Older versions kept preferences in the work bookmark. Only migrate valid
+  // choices, leaving automatic defaults (such as tablet type size) responsive.
+  const preferencesKey = 'komaglide.novel.preferences.v1';
+  const shared = source.preferences ?? readLocal(preferencesKey);
+  const storedPreferences = shared ?? saved ?? {};
+  const preferences = {};
+  function saveLocalPreferences() {
+    try { window.localStorage.setItem(preferencesKey, JSON.stringify(preferences)); }
+    catch { /* The userscript manager can still save across sites. */ }
+  }
+  function savePreferences() {
+    saveLocalPreferences();
+    source.savePreferences?.(preferences);
+  }
   const chapterProgressKey = id => key + '.progress.' + encodeURIComponent(id);
   function savedPosition(id) {
     if (state.chapter === id && state.anchor) return state.anchor;
-    try { return JSON.parse(window.localStorage.getItem(chapterProgressKey(id))); }
-    catch { return null; }
+    return readLocal(chapterProgressKey(id));
   }
   // Preserve the previous single-chapter bookmark when opening another chapter after an update.
   if (typeof state.chapter === 'string' && state.anchor) {
@@ -356,9 +371,6 @@ function mountNovelReader(document, window, source) {
   const entry = chapters.findIndex(chapter => chapter.id === initialChapter);
   let current = -1;
   let loading = false;
-  function persist() {
-    try { window.localStorage.setItem(key, JSON.stringify(state)); } catch { /* Keep reading in this session. */ }
-  }
   const prose = $('prose');
   const paged = () => reader.dataset.mode === 'paged';
   const vertical = () => reader.dataset.writing === 'vertical';
@@ -552,8 +564,8 @@ function mountNovelReader(document, window, source) {
     const {paragraph, offset} = position();
     state.anchor = readingAnchor = {paragraph, offset};
     try { window.localStorage.setItem(chapterProgressKey(state.chapter), JSON.stringify(state.anchor)); }
-    catch { /* The work bookmark is also stored with the reading preferences. */ }
-    persist();
+    catch { /* The work bookmark also records the current position. */ }
+    try { window.localStorage.setItem(key, JSON.stringify(state)); } catch { /* Keep reading in this session. */ }
   }
   async function selectChapter(index, lastPage = false, anchor = null) {
     if (loading || index < 0 || index >= chapters.length) return;
@@ -692,8 +704,11 @@ function mountNovelReader(document, window, source) {
     showCurrentChapter();
   };
   $('contents-close').onclick = () => contents.close();
+  if (typeof storedPreferences.sidebarCollapsed === 'boolean') {
+    preferences.sidebarCollapsed = storedPreferences.sidebarCollapsed;
+  }
   function applySidebar() {
-    const collapsed = state.sidebarCollapsed === true;
+    const collapsed = preferences.sidebarCollapsed === true;
     sidebar.hidden = collapsed;
     $('reader-layout').toggleAttribute('data-sidebar-collapsed', collapsed);
     sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
@@ -702,13 +717,12 @@ function mountNovelReader(document, window, source) {
   }
   sidebarToggle.onclick = () => {
     const anchor = current >= 0 ? position() : null;
-    state.sidebarCollapsed = !sidebar.hidden;
+    preferences.sidebarCollapsed = !sidebar.hidden;
+    savePreferences();
     applySidebar();
     if (current >= 0) {
       layout(anchor);
       remember();
-    } else {
-      persist();
     }
     if (!sidebar.hidden) {
       sidebar.querySelector('[aria-current="page"]')?.scrollIntoView({block:'nearest'});
@@ -864,25 +878,33 @@ function mountNovelReader(document, window, source) {
     $('size-output').value = $('size').value + ' px';
   }
   for (const radio of document.querySelectorAll('input[name="theme"]')) {
-    if (radio.value === state.theme) radio.checked = true;
+    if (radio.value === storedPreferences.theme) {
+      preferences.theme = radio.value;
+      radio.checked = true;
+    }
     if (radio.checked) document.documentElement.dataset.theme = radio.value;
     radio.onchange = () => {
-      document.documentElement.dataset.theme = state.theme = radio.value;
-      persist();
+      document.documentElement.dataset.theme = preferences.theme = radio.value;
+      savePreferences();
     };
   }
   for (const field of ['size', 'leading', 'mode', 'writing', 'page-layout']) {
     const input = $(field);
-    if (field === 'size' && Number.isInteger(state.size) && state.size >= 16 && state.size <= 30) input.value = state.size;
+    const value = storedPreferences[field];
+    const valid = field === 'size' ? Number.isInteger(value) && value >= input.min && value <= input.max
+      : [...input.options].some(option => option.value === value);
+    if (valid) input.value = preferences[field] = value;
     else if (field === 'size' && window.matchMedia('(min-width: 600px) and (any-pointer: coarse)').matches) input.value = '22';
-    if (input.options && [...input.options].some(option => option.value === state[field])) input.value = state[field];
     input.oninput = () => {
       const anchor = current < 0 ? null : position();
-      state[field] = field === 'size' ? Number(input.value) : input.value;
+      preferences[field] = field === 'size' ? Number(input.value) : input.value;
+      savePreferences();
       applySettings();
       if (current >= 0) { layout(anchor); remember(); }
     };
   }
+  if (source.preferences) saveLocalPreferences();
+  else if (!shared && Object.keys(preferences).length) savePreferences();
   applySettings();
   const startIndex = entry >= 0 ? entry : Math.max(0, initial);
   void selectChapter(startIndex, false, savedPosition(chapters[startIndex].id));
